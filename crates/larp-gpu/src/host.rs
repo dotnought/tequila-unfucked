@@ -20445,6 +20445,17 @@ impl Host {
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
+    pub(crate) fn lmb_uma(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            // SAFETY: live device and matching output structure.
+            unsafe {
+                self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), std::mem::size_of_val(&arch) as u32)
+            }.is_ok() && arch.UMA.as_bool()
+        })
+    }
+
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()

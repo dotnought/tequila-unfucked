@@ -252,7 +252,19 @@ fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
-    let asked = ASKED.load(Relaxed);
+    let mut asked = ASKED.load(Relaxed);
+    if lmb() {
+        static PERCENT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            match std::env::var("LARP_CARD_BUDGET_PERCENT").ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                Some(p) if p > 0 => u64::from(p.clamp(50, 90)),
+                _ => 0,
+            }
+        });
+        if *PERCENT != 0 && let Some(host) = crate::host::host() {
+            let cap = host.adapter_memory() / 100 * *PERCENT;
+            if cap != 0 { asked = if asked == 0 { cap } else { asked.min(cap) }; }
+        }
+    }
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
         // One relaxed store per look: the PC memory the system moved the
         // process's allocations to (and its system-memory heaps), for the
@@ -1229,13 +1241,34 @@ fn placement_room() -> u64 {
 /// Until the first figures there are this says no without settling; after
 /// them it holds for the run: the budget moves while the title runs, and a
 /// pool laid out is not taken apart.
+static SHARE_NEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn share_candidate() -> bool {
+    lmb() && !crate::host::on_wine() && larp_shader::emit::host_nvidia()
+        && share_asked(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()).is_none()
+        && crate::host::made_host().is_some_and(|h| h.adapter_memory() > 0)
+        && figures().is_some_and(|f| f.budget < 16 << 30)
+}
+
+pub(crate) fn share_layout(own: u64) -> bool {
+    if share_pool() { return true; }
+    if share_candidate() && figures().is_some_and(|f| own > f.budget / 100 * 25) {
+        SHARE_NEEDED.store(true, Relaxed);
+        return true;
+    }
+    false
+}
+
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| share_asked(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()));
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if lmb() && ASKED.is_none() && (SHARE_NEEDED.load(Relaxed) || crate::host::made_host().is_some_and(|h| h.lmb_uma())) {
+        return true;
+    }
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_by_budget(f.budget))),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_by_budget(f.budget) || (lmb() && crate::host::on_wine() && f.budget < 16 << 30))),
     })
 }
 

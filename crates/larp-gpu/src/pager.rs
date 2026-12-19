@@ -1997,6 +1997,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         };
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
+        let was_paused = CEILING.load(Relaxed) != 0;
         let before = if crate::cardmem::lmb() {
             t.settle_loan();
             Some(t.budget())
@@ -2005,8 +2006,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         if let Some(before) = before && !matches!(result, Handed::Done) && t.budget() > before {
             // All partial reservations have been rolled back under both locks.
             t.set_budget(before.max(t.used()));
-            t.settle_loan();
         }
+        if before.is_some() { t.settle_loan(); }
+        let resumed = was_paused && CEILING.load(Relaxed) == 0;
         let reclaim = matches!(result, Handed::ReclaimAndRetry);
         let limit = if reclaim { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
@@ -2015,6 +2017,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         drop(t);
         // A map that found no room retries once what was given back is
         // in the buddy again: here, and what the decommitter holds.
+
+        if resumed { notify_freed(true, FreedSlots::default()); }
         decommit_off_thread(pending, reclaim || decommit_urgent());
         if reclaim {
             flush_bg_decommits();
@@ -2056,6 +2060,7 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    let mut small = 0u64;
     let mut blocks = 0u64;
     for i in 0..count {
         let s = size(i);
@@ -2070,9 +2075,14 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
                 return Handed::Refused(RefusalKind::Budget);
             };
             blocks = total;
+        } else if crate::cardmem::lmb() {
+            // LMB estimates small pages for admission. Actual charges still
+            // follow newly allocated pages, including split CPU/GPU classes.
+            small += s.next_multiple_of(SLOT as u64);
         }
     }
-    if !t.allows(blocks) {
+    let admission = blocks.saturating_add(small.next_multiple_of(PAGE as u64));
+    if !t.allows(admission) {
         return Handed::Refused(RefusalKind::Budget);
     }
     t.set_used(t.used() + blocks);

@@ -13,6 +13,7 @@ const SPILLED: u64 = 1;
 const INELIGIBLE: u64 = u64::MAX;
 
 pub(crate) fn enabled() -> bool {
+    if super::lmb() { return false; }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("LARP_PLACE_MOVE"))
 }

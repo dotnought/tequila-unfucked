@@ -50,6 +50,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        check: Option<extern "C" fn(u64) -> i32>,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -209,7 +210,10 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
+    extern "C" fn check_growth(bytes: u64) -> i32 {
+        crate::cardmem::may_grow(bytes).into()
+    }
+    let grow = !crate::cardmem::lmb() && crate::cardmem::may_grow(allocator.block);
     // `LARP_COMMIT_GIVE_BACK`: an out-of-memory refusal gets one emergency
     // reclaim and a single retry (larp-more-better v0.7.0 `texheap.rs`,
     // GPL-3.0-or-later). No lock of this layer is held here.
@@ -231,6 +235,7 @@ pub(crate) fn texture(
                     desc,
                     state.0,
                     grow.into(),
+                    if crate::cardmem::lmb() { Some(check_growth) } else { None },
                     &mut texture,
                     &mut bytes,
                     &mut how,
@@ -512,7 +517,7 @@ mod tests {
             };
             let place = |texture: &mut *mut c_void| {
                 let (mut bytes, mut how, mut saved) = (0, 0, 0);
-                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, texture, &mut bytes, &mut how, &mut saved)
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, None, texture, &mut bytes, &mut how, &mut saved)
             };
             let taken = || {
                 let (mut all, mut taken) = (0, 0);

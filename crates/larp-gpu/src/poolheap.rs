@@ -487,7 +487,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let (placement, range) = pool_at(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool() && !crate::cardmem::share_candidate() {
         return None;
     }
     // Declared before the guard so every early return releases heaps outside STATE.
@@ -980,6 +980,9 @@ fn try_layout(
             bytes: (m.end - address) as u64,
             spans,
         });
+    }
+    if crate::cardmem::lmb() && !crate::cardmem::share_layout(ones.iter().map(|o| o.size).sum()) {
+        return Err(Why::Busy);
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
     let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);

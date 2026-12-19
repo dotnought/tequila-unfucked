@@ -3212,6 +3212,9 @@ impl Store {
             return true;
         }
         let frame = crate::frame::current();
+        if crate::cardmem::lmb() && self.guard.active() {
+            self.guard.hold_to(crate::keptagain::limit(self.kept.len()));
+        }
         let refresh = self.looked != Some(frame);
         let figures = if refresh {
             self.going.expire(crate::host::finished(), frame);
@@ -3304,6 +3307,9 @@ impl Store {
             let stored = self.by_name.remove(&name)?;
             if self.guard.active() {
                 self.guard.dropped((name.path, name.index, name.first), now);
+            }
+            if crate::cardmem::lmb() && self.guard.active() {
+                self.guard.hold_to(crate::keptagain::limit(self.kept.len()));
             }
             return Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going));
         }

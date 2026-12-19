@@ -1,0 +1,21 @@
+name: Windows VRAM test release
+on:
+  push:
+    tags: ['v0.4.3-lmb-test.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g pnpm@10
+      - run: ./scripts/build-release.ps1 -SkipInstaller
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = (Get-Item dist/*.zip).FullName
+          gh release create $env:GITHUB_REF_NAME $zip dist/SHA256SUMS.txt --verify-tag --prerelease --title "Tequila 0.4.3 VRAM test" --notes "Choose VRAM Management in the launcher. Default keeps Tequila behavior. LMB 0.6.2 selects the experimental policy based on a712fff."

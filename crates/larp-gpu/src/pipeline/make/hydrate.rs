@@ -126,7 +126,9 @@ impl Pass {
     pub(super) fn new() -> Option<Self> {
         if crate::cardmem::lmb() {
             if !enabled(total_ram_gib(), std::env::var("LARP_PSO_IDLE_HYDRATE").ok().as_deref())
-                || lmb_retention().all || !lmb_retention().lasting {
+                || lmb_retention().all || !lmb_retention().lasting
+                || std::env::var("LARP_PIPELINE_DEMAND_ONLY").is_ok_and(|v|
+                    matches!(v.trim(), "1" | "on" | "true" | "yes")) {
                 return None;
             }
         } else if !enabled(total_ram_gib(), std::env::var("LARP_HYDRATE_PSOS").ok().as_deref()) {
@@ -180,12 +182,20 @@ impl Pass {
                 .iter()
                 .flat_map(|map| map.values())
                 .filter(|p| eligible(p))
+                .take(if crate::cardmem::lmb() { MAX_ATTEMPTS * 2 } else { usize::MAX })
                 .cloned()
                 .collect()
         };
         // Rank and look at the disk without holding SHARED.
-        pending.retain(|p| cached(p));
-        pending.sort_unstable_by(|p, q| rank(p).cmp(&rank(q)).then_with(|| q.key.cmp(&p.key)));
+        if crate::cardmem::lmb() {
+            pending.sort_unstable_by(|p, q| {
+                let priority = |p: &Pending| (p.lmb_blocks_draw(), p.shaders.iter().any(|s| s.stage == "mesh"));
+                priority(p).cmp(&priority(q)).then_with(|| p.key.cmp(&q.key))
+            });
+        } else {
+            pending.retain(|p| cached(p));
+            pending.sort_unstable_by(|p, q| rank(p).cmp(&rank(q)).then_with(|| q.key.cmp(&p.key)));
+        }
         if pending.len() > MAX_ATTEMPTS {
             pending.drain(..pending.len() - MAX_ATTEMPTS);
         }
@@ -217,14 +227,18 @@ impl Pass {
         forget_described();
         let make = || HostPipeline::new(&p.shaders, p.graphics.as_deref(), false);
         let made = if crate::cardmem::lmb() {
-            blobs::cached_only(&mut self.remaining, || in_play_now() && WAITING.load(Ordering::Relaxed) == 0
-                && DONE_WAITERS.load(Ordering::Relaxed) == 0, make)
+            // Tequila excludes the hydration job itself from making_now().
+            blobs::cached_only(&mut self.remaining, || !bulk_building() && idle(), make)
         } else {
             blobs::unless_on_disk(false, make).0
         };
         forget_described();
         self.next = Instant::now() + GAP;
         if let Some(made) = made {
+            if crate::cardmem::lmb() {
+                let previous = KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                if (previous + 1).is_multiple_of(64) { lmb_commit_sample(); }
+            }
             let _ = p.made.set(Some(made));
             std::sync::atomic::fence(Ordering::SeqCst);
             notify_done();

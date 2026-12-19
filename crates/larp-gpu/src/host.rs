@@ -5196,7 +5196,7 @@ impl<T> Spare<T> {
 
     fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
         // Preallocate both stacks so returns never grow them under the lock.
-        let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = if crate::cardmem::lmb() { 128 << 20 } else if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
         Spare {
             first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),

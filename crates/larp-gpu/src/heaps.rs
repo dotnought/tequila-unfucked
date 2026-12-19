@@ -305,7 +305,7 @@ impl Growth {
     }
 
     fn failed(self, error: Option<HRESULT>, now: u64) -> Self {
-        if crate::cardmem::lmb() || (self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY))) {
+        if self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
             Self::RetryAfter(now.saturating_add(1_000))
         } else {
             Self::Unsupported
@@ -834,7 +834,12 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         let mut pool = pool(kind);
         let previous = pool.growth;
-        pool.growth = previous.failed(error, crate::host::now_ms());
+        let now = crate::host::now_ms();
+        pool.growth = if kind.on_card() && crate::cardmem::lmb() {
+            Growth::RetryAfter(now.saturating_add(1_000))
+        } else {
+            previous.failed(error, now)
+        };
         let state = pool.growth;
         drop(pool);
         if previous == Growth::Ready || (previous != state && state == Growth::Unsupported) {

@@ -539,8 +539,8 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 }
             }
         }
-        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
-            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
+        std::sort(found.begin(), found.end(), [heaps](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (!heaps->lmb && a.taken == b.taken && a.heap < b.heap);
         });
         for (const auto& pool : pools) {
             if (!pool.movable()) continue;

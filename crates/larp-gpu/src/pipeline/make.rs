@@ -303,10 +303,10 @@ fn lmb_retention() -> &'static LmbRetention {
     SETTINGS.get_or_init(|| {
         let enabled = |key: &str, default| std::env::var(key).map_or(default, |v|
             !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        let one = |key: &str| std::env::var(key).is_ok_and(|v| v.trim() == "1");
-        let live = !one("LARP_PRELOAD");
+        let live = !std::env::var("LARP_PRELOAD").is_ok_and(|v|
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         LmbRetention {
-            all: one("LARP_KEEP_GRAPHICS_PIPELINES"),
+            all: std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES").is_some_and(|v| v == "1"),
             drawn: live && enabled("LARP_KEEP_DRAWN_PIPELINES", true),
             lasting: live && enabled("LARP_KEEP_LASTING_PIPELINES",
                 memory_status().is_some_and(|m| m.ull_total_phys >> 20 > 32_768)),
@@ -649,6 +649,11 @@ impl Pending {
             && self.graphics.as_deref().is_some_and(GraphicsState::screen_pass)
     }
 
+    fn lmb_blocks_draw(&self) -> bool {
+        self.lasting() || (self.culls() && crate::cullfirst::on())
+            || (crate::cullfirst::shadow_wait() && self.shadow())
+    }
+
     fn should_preload_keep(&self) -> bool {
         if self.computes() || self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
@@ -657,10 +662,12 @@ impl Pending {
         if crate::cardmem::lmb() {
             static INITIAL: std::sync::Once = std::sync::Once::new();
             INITIAL.call_once(lmb_commit_sample);
+            static DRAWN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
             let policy = lmb_retention();
             return policy.all || (self.base.is_some() && !LMB_QUAD_LOW.load(Ordering::Relaxed))
                 || (!LMB_DRAWN_LOW.load(Ordering::Relaxed)
-                    && ((policy.lasting && self.blocks_draw()) || (policy.drawn && tier == TIER_DRAWN)));
+                    && ((policy.lasting && self.lmb_blocks_draw())
+                        || (policy.drawn && DRAWN.get_or_init(super::created::drawn).contains(self.key()))));
         }
         if tier == TIER_PREDICTED {
             // Recheck at execution: live creation and replay can run far
@@ -4498,6 +4505,7 @@ static COLD: Mutex<Option<ColdBook>> = Mutex::new(None);
 /// Puts `p` (made) in the cold book at its first bind, or marks it pinned
 /// ([`cold_pinned`]). Starts the sweeper ([`cold_sweeper`]) with the first.
 fn cold_register(p: &Arc<Pending>) {
+    if crate::cardmem::lmb() { return; }
     let pinned = cold_pinned(p);
     let to = if pinned { COLD_PINNED } else { COLD_TRACKED };
     if p.cold.compare_exchange(COLD_UNTRACKED, to, Ordering::Relaxed, Ordering::Relaxed).is_err() || pinned {

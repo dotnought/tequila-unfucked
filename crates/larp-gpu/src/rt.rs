@@ -4917,7 +4917,17 @@ fn claim_compactions(
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let mut taken = Vec::new();
     let lmb = crate::cardmem::lmb();
-    if lmb && !crate::host::started().is_multiple_of(4) { return; }
+    if lmb {
+        // Multiple lists can record top-level jobs for the same submission.
+        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+        let serial = crate::host::started();
+        if !serial.is_multiple_of(4)
+            || LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last|
+                (last == u64::MAX || last < serial).then_some(serial)).is_err()
+        {
+            return;
+        }
+    }
     for (name, build, size, title) in candidates(if lmb { 64 } else { compact_most() }) {
         let Some(new) = Lease::allocate(size, title, lmb) else {
             ABANDONED.fetch_add(1, Ordering::Relaxed);

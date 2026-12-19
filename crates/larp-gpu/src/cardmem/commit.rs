@@ -33,6 +33,7 @@ pub(crate) fn parse_give_back_enabled(value: Option<&OsStr>) -> bool {
 /// Whether commit-refusal reclaim + single retry is on
 /// (`LARP_COMMIT_GIVE_BACK`, default on; `0|off|false|no` disables).
 pub(crate) fn give_back_on() -> bool {
+    if super::lmb() { return false; }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_give_back_enabled(std::env::var_os("LARP_COMMIT_GIVE_BACK").as_deref());

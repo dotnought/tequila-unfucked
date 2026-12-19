@@ -3120,21 +3120,43 @@ pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static STRIPES: AtomicU64 = AtomicU64::new(0);
     static STRIPED: OnceLock<bool> = OnceLock::new();
-    let striped = *STRIPED.get_or_init(|| striped_from(std::env::var("LARP_STRIPED_SWEEP").ok().as_deref()));
     let frame = crate::frame::current();
-    // Before the claim, so a frame another submitter claims costs nothing
-    // more than the look (once a frame, `crate::cardmem::figures`).
-    if frame.saturating_sub(SWEPT.load(Relaxed)) < if striped { 1 } else { SWEEP_FRAMES } {
-        return;
-    }
-    let card = card_pressed();
-    let Some(sweep) = Sweep::claim_strided(&SWEPT, &STRIPES, frame, striped, card.stride()) else { return };
+    let lmb = crate::cardmem::lmb();
+    let (sweep, idle) = if lmb {
+        let last = SWEPT.load(Relaxed);
+        if frame.saturating_sub(last) < 4 || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        // All shared views, but only a quarter of the allocated pages per table.
+        (Sweep { first: 0, count: SWEEP_FRAMES as usize }, 4)
+    } else {
+        let striped = *STRIPED.get_or_init(|| striped_from(std::env::var("LARP_STRIPED_SWEEP").ok().as_deref()));
+        if frame.saturating_sub(SWEPT.load(Relaxed)) < if striped { 1 } else { SWEEP_FRAMES } {
+            return;
+        }
+        let card = card_pressed();
+        let Some(sweep) = Sweep::claim_strided(&SWEPT, &STRIPES, frame, striped, card.stride()) else { return };
+        (sweep, idle_now(heap(), idle_frames(), card))
+    };
     let now = frame + 1;
-    let idle = idle_now(heap(), idle_frames(), card);
     let mut ended: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
-            let Some(page) = page.get() else { continue };
+    static CURSORS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    for (cursor, (table, ranged, let_go)) in CURSORS.iter().zip([
+        (&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)
+    ]) {
+        let (start, mut left) = if lmb {
+            let pages = table.0.iter().filter(|p| p.get().is_some()).count();
+            (cursor.load(Relaxed) as usize % PAGES, pages.div_ceil(4))
+        } else { (0, PAGES) };
+        for offset in 0..PAGES {
+            if left == 0 { break; }
+            let p = (start + offset) % PAGES;
+            if !sweep.visits(p) { continue; }
+            let Some(page) = table.0[p].get() else { continue };
+            if lmb {
+                left -= 1;
+                cursor.store((p + 1) as u64, Relaxed);
+            }
             if page.live.load(Acquire) == 0 {
                 continue;
             }

@@ -406,7 +406,11 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
     drop(guard);
     // Keep the continuation after a full refusal budget stable even
     // though the map groups aliases in arbitrary iteration order.
-    order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));
+    if crate::cardmem::lmb() {
+        order.sort_by_key(|group| group.rank);
+    } else {
+        order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));
+    }
     Some(order)
 }
 

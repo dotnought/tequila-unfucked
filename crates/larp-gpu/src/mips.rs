@@ -3216,7 +3216,14 @@ impl Store {
         let figures = if refresh {
             self.going.expire(crate::host::finished(), frame);
             let figures = crate::cardmem::figures();
-            self.limit = kept_cap().limit(figures, self.kept_bytes, self.limit);
+            self.limit = if crate::cardmem::lmb() {
+                figures.map_or(0, |f| {
+                    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+                    lmb_kept_limit(f.target(), dedicated)
+                })
+            } else {
+                kept_cap().limit(figures, self.kept_bytes, self.limit)
+            };
             KEPT_LIMIT.store(self.limit, Relaxed);
             figures
         } else {
@@ -3244,7 +3251,7 @@ impl Store {
             return true;
         }
         let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else { return true };
+        let Some(holes) = free_block_bytes(crate::cardmem::lmb() || credits_holes(dedicated), crate::texheap::bytes) else { return true };
         let mut short = kept_deficit(asked, self.going.bytes, holes);
         let floor = kept_floor().min(self.limit);
         while short > 0 && !self.kept.is_empty() && (floor == 0 || self.kept_bytes > floor) {
@@ -3380,6 +3387,17 @@ impl Stored {
 
 /// Preserve cache headroom on small cards without churning evictions on
 /// larger cards. Explicit launch limits take precedence in `KeptCap`.
+fn lmb_kept_limit(target: u64, dedicated: u64) -> u64 {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    CAP.get_or_init(|| std::env::var("LARP_KEPT_MIPS_MB").ok()?.trim().parse::<u64>().ok()
+        .map(|mb| mb.min(1 << 20) << 20))
+        .unwrap_or_else(|| match dedicated {
+            d if d >= 19_968 << 20 => 2048 << 20,
+            d if d != 0 && d < 7 << 30 => 192 << 20,
+            _ => (target / 24).clamp(128 << 20, 512 << 20),
+        })
+}
+
 fn kept_limit(f: crate::cardmem::Figures) -> u64 {
     if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
         (f.target() / 48).clamp(128 << 20, 256 << 20)
@@ -3591,6 +3609,13 @@ const SYNC_TRIM_EVICTIONS: usize = 32;
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
 /// submission can retry this frame. Store::release still enforces the cap
 /// on every insertion, and taking the required upload ops is independent.
+pub(crate) fn trim_lmb() {
+    if let Ok(mut guard) = MIPS.try_write() && let Some(m) = guard.as_mut() {
+        m.store.trim();
+        sync_kept_bytes(m);
+    }
+}
+
 fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.load(Relaxed) == frame {
         return false;
@@ -3605,7 +3630,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     }
     let mut complete = true;
     if let Some(m) = guard.as_mut() {
-        complete = m.store.trim_slice(SYNC_TRIM_EVICTIONS);
+        complete = m.store.trim_slice(if crate::cardmem::lmb() { usize::MAX } else { SYNC_TRIM_EVICTIONS });
         if std::ptr::eq(mips, &MIPS) {
             sync_kept_bytes(m);
         }
@@ -3715,6 +3740,7 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 }
 
 fn current_compaction_mode() -> CompactionMode {
+    if crate::cardmem::lmb() { return CompactionMode::Off; }
     static MODE: OnceLock<CompactionMode> = OnceLock::new();
     *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
 }

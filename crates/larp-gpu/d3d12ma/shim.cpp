@@ -254,7 +254,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
-    for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
+    for (int i = 0; i < 5; ++i) made->sizes[i] = (flags & 4) ? block : block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -263,6 +263,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+        if (SUCCEEDED(hr) && (flags & 4)) made->pools[i]->RetainEmptyBlocks();
     }
     if (FAILED(hr)) {
         for (D3D12MA::Pool* pool : made->pools)
@@ -651,5 +652,26 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+}
+
+// LMB pools all use the same block size. Recheck emptiness under the pool write lock.
+extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64 target, UINT64 used, BOOL spill) {
+    UINT64 limit = 0;
+    for (;;) {
+        UINT64 since = UINT64_MAX, empty = 0;
+        D3D12MA::Pool* oldest = nullptr;
+        for (auto pool : heaps->pools) {
+            UINT64 at;
+            empty += pool->EmptyBlocks(&at) * heaps->block;
+            if (at < since) { oldest = pool; since = at; }
+        }
+        if (!limit) {
+            const UINT64 live = used > empty ? used - empty : 0;
+            limit = !spill && target > live ? (target - live) / 2 : 0;
+            if (limit < (128ULL << 20)) limit = 128ULL << 20;
+            if (limit > (1ULL << 30)) limit = 1ULL << 30;
+        }
+        if (empty <= limit || !oldest || !oldest->ReleaseOldestEmptyBlock()) return;
     }
 }

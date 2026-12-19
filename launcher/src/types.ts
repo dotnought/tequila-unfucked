@@ -45,6 +45,7 @@ export interface LaunchOptions {
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
+  vramManagement: string | null
   texturePolicy: string | null
   quadPrewarm: boolean
   rainBarriers: string | null

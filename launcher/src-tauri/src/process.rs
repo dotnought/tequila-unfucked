@@ -297,6 +297,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
+    "LARP_VRAM_MANAGEMENT",
     "LARP_TEXTURE_POLICY",
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
@@ -575,7 +576,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
     }
-    if let Some(policy) = &launch.texture_policy {
+    if launch.vram_management.as_deref() == Some("lmb062") {
+        child.env("LARP_VRAM_MANAGEMENT", "lmb062");
+    } else if let Some(policy) = &launch.texture_policy {
         child.env("LARP_TEXTURE_POLICY", policy);
     }
     child.env(

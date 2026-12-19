@@ -1034,6 +1034,10 @@ public:
 
     If no name was associated with the allocation, returns NULL.
     */
+    // LMB policy for fixed texture pools. Enable before publishing the pool.
+    void RetainEmptyBlocks();
+    size_t EmptyBlocks(UINT64* oldest);
+    BOOL ReleaseOldestEmptyBlock();
     LPCWSTR GetName() const;
 
     /** \brief Begins defragmentation process of the current pool.

@@ -259,6 +259,13 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MB',
   },
   {
+    key: 'vramManagement',
+    label: 'VRAM Management',
+    description: 'Default uses Tequila’s memory policy. LMB 0.6.2 changes streaming loans, texture retention and GPU copy limits and disables automatic texture pressure adjustments.',
+    control: 'select',
+    choices: [['', 'Default'], ['lmb062', 'LMB 0.6.2']],
+  },
+  {
     key: 'cardBudget',
     label: 'Card VRAM Budget',
     description: 'Caps the VRAM allocation budget used by the compatibility layer.',
@@ -478,6 +485,7 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'mipBias',
   'streamBudget',
+  'vramManagement',
   'cardBudget',
   'keptMipsMb',
   'texturePolicy',

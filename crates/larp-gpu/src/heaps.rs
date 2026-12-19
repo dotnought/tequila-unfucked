@@ -168,6 +168,16 @@ fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<
 
 fn heap_size_of(kind: Kind) -> u64 {
     static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    // Fixed tile and geometry pools retain Tequila's placement granularity.
+    if kind == Kind::Card && crate::cardmem::lmb() {
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        return match dedicated {
+            0 => HEAP,
+            d if d < 7 << 30 => 32 << 20,
+            d if d < SMALL_CARD => 64 << 20,
+            _ => HEAP,
+        };
+    }
     let card = if kind == Kind::Card {
         *CARD.get_or_init(|| {
             let raw = std::env::var("LARP_CARD_HEAP_MB").ok()?;
@@ -413,6 +423,7 @@ fn request_growth(device: &ID3D12Device) {
 /// geometry pools grow) finds room instead of waiting on a 128 MiB
 /// `CreateHeap`.
 fn card_prefill_on() -> bool {
+    if crate::cardmem::lmb() { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_card_prefill(std::env::var("LARP_CARD_HEAP_PREFILL").ok().as_deref());
@@ -858,6 +869,8 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
 /// "Heaps go back").
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
+    let large = kind == Kind::Card && crate::cardmem::lmb()
+        && crate::host::host().is_some_and(|h| h.adapter_memory() >= 19_968 << 20);
     let released = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
@@ -872,7 +885,9 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
         let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
-        let retire = if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
+        let retire = if large {
+            retire_on_return(6, heap, others)
+        } else if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
             retire_on_return(limit, heap, others)
         } else {
             others.next().map(|_| heap)
@@ -947,6 +962,14 @@ fn take_cold_spare<H>(
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
+    if crate::cardmem::lmb() {
+        let keep = if f.used > f.target() { 0 } else if f.used.saturating_add(f.reserve()) >= f.target() { 1 } else { return };
+        let now = crate::host::now_ms();
+        for kind in CARD_KINDS {
+            release(kind, take_spare(kind, now, 0, keep));
+        }
+        return;
+    }
     let idle_ms = match card_trim(f, crate::cardmem::tight_budget(), crate::cardmem::recovering()) {
         None => return,
         Some(CardTrim::Surplus) => {

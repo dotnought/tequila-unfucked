@@ -46,6 +46,7 @@ pub struct LaunchOptions {
     pub resolution: String,
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
+    pub vram_management: Option<String>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
     pub texture_policy: Option<String>,
@@ -163,6 +164,7 @@ impl Default for LaunchOptions {
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
+            vram_management: None,
             card_budget: None,
             kept_mips_mb: None,
             texture_policy: None,
@@ -411,6 +413,7 @@ impl Config {
             matches!(options.prepare_mode.as_str(), "fast" | "balanced" | "full"),
             "Choose a shader preparation mode"
         );
+        ensure!(options.vram_management.as_deref().is_none_or(|v| v == "lmb062"), "Choose a supported VRAM management policy");
         ensure!(options.texture_policy.as_deref().is_none_or(|v| matches!(v, "vram" | "full")), "Choose a supported texture policy");
         ensure!(options.rain_barriers.as_deref().is_none_or(|v| v == "off"), "Choose a supported rain barrier mode");
         ensure!(

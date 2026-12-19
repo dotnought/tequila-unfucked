@@ -5528,6 +5528,7 @@ public:
     virtual ~NormalBlock();
 
     BlockVector* GetBlockVector() const { return m_BlockVector; }
+    UINT64 m_EmptySinceMs = 0;
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
     HRESULT Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
@@ -5845,6 +5846,9 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    bool m_RetainEmpty = false;
+    size_t EmptyBlocks(UINT64* oldest);
+    bool ReleaseOldestEmptyBlock();
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8734,6 +8738,14 @@ void BlockVector::Free(Allocation* hAllocation)
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
+        // LMB a712fff: retain empty blocks until the layer trims across all pools.
+        if (m_RetainEmpty)
+        {
+            if (pBlock->m_pMetadata->IsEmpty())
+                pBlock->m_EmptySinceMs = GetTickCount64();
+            IncrementallySortBlocks();
+            return;
+        }
         // pBlock became empty after this deallocation.
         if (pBlock->m_pMetadata->IsEmpty())
         {
@@ -10193,6 +10205,44 @@ void Pool::SetName(LPCWSTR Name)
 LPCWSTR Pool::GetName() const
 {
     return m_Pimpl->GetName();
+}
+
+void Pool::RetainEmptyBlocks() { m_Pimpl->GetBlockVector()->m_RetainEmpty = true; }
+size_t Pool::EmptyBlocks(UINT64* oldest) { return m_Pimpl->GetBlockVector()->EmptyBlocks(oldest); }
+BOOL Pool::ReleaseOldestEmptyBlock() { return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock(); }
+
+size_t BlockVector::EmptyBlocks(UINT64* oldest)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    size_t count = 0;
+    *oldest = UINT64_MAX;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (!block->m_pMetadata->IsEmpty()) continue;
+        ++count;
+        if (block->m_EmptySinceMs < *oldest) *oldest = block->m_EmptySinceMs;
+    }
+    return count;
+}
+
+bool BlockVector::ReleaseOldestEmptyBlock()
+{
+    NormalBlock* released = nullptr;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!m_RetainEmpty || m_Blocks.size() <= m_MinBlockCount) return false;
+        size_t oldest = SIZE_MAX;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+            if (m_Blocks[i]->m_pMetadata->IsEmpty() &&
+                (oldest == SIZE_MAX || m_Blocks[i]->m_EmptySinceMs < m_Blocks[oldest]->m_EmptySinceMs))
+                oldest = i;
+        if (oldest == SIZE_MAX) return false;
+        released = m_Blocks[oldest];
+        m_Blocks.remove(oldest);
+    }
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), released);
+    return true;
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

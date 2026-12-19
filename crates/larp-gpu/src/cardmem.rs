@@ -122,11 +122,46 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+// LMB 0.6.2 (a712fff), GPL-3.0-or-later. One policy for the process lifetime.
+pub(crate) fn lmb() -> bool {
+    static MODE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_VRAM_MANAGEMENT").as_deref() == Ok("lmb062"));
+    *MODE
+}
+
+// Publish room and sample number together. The pager must never take LOOK under the title lock.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(u32::MAX as u64);
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look ([`ROOM_LOOK`]),
+/// lock-free so `crate::pager`'s loan can read it under title locks.
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
+        if lmb() {
+            return self.budget.saturating_sub((self.budget / 16).max(256 << 20));
+        }
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
@@ -197,6 +232,10 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     l.figures = fresh_figures();
+    if lmb() {
+        publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+        check_wddm_spill_guard(l.figures);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -634,6 +673,7 @@ impl WddmSpillGuard {
 static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
 static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Trims the guard started since the start, for the summary.
+static SPILL_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SPILL_TRIMS: AtomicU64 = AtomicU64::new(0);
 
 /// One frame's look for the guard (from [`pressure_tick`]).
@@ -645,7 +685,7 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
         return;
     }
     let action = WDDM_SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
-    SPILL_SPARES.store(action.spares(), Relaxed);
+    SPILL_SPARES.store(!lmb() && action.spares(), Relaxed);
     if action.warn {
         tracing::warn!(
             used_mb = figures.used >> 20,
@@ -657,6 +697,12 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
              trimming the layer's caches off-thread (consider lowering RT/GI/streaming settings)",
             action.sustained
         );
+    }
+    if lmb() {
+        if action.trim {
+            SPILL_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return;
     }
     if action.trim && trim_spill_now() == SpillTrim::Started {
         SPILL_TRIMS.fetch_add(1, Relaxed);
@@ -671,6 +717,14 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 /// nothing here takes the `MIPS` lock, so the trim never waits on a frame's
 /// texture work.
 fn trim_spill_caches() {
+    if lmb() {
+        crate::texheap::trim_empty(None, true);
+        crate::mips::trim_lmb();
+        crate::heaps::trim_idle_card_spare();
+        let _ = crate::rt::trim_spare_slabs();
+        crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
+        return;
+    }
     crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
     crate::heaps::trim_idle_card_spare();
     crate::mips::trim_idle_read_pool();
@@ -797,6 +851,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     let card = figures();
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
+    if lmb() {
+        // Dispatch outside LOOK and allocator locks, on Tequila's normal maintenance path.
+        crate::texheap::trim_empty(card, false);
+        if SPILL_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) && trim_spill_now() == SpillTrim::Started {
+            SPILL_TRIMS.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen, window, recovery) = &mut *g;
     // Post-spill recovery (Wave 5L): stepped even without the title's pool,
@@ -994,6 +1056,7 @@ pub(crate) fn cold_pipelines_wanted_for(level: u32, recovering: bool, f: Figures
 /// [`cold_pipelines_wanted_for`] now. Reads the account (atomics and the
 /// texture allocator's counts): for a sweep a second, not a draw.
 pub(crate) fn cold_pipelines_wanted() -> bool {
+    if lmb() { return false; }
     let level = pressure_level();
     let recovering = recovering();
     figures().is_some_and(|f| {
@@ -1064,6 +1127,7 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool, reserve: Option
 /// the budget ([`copy_placement_cap`]); `0` restores [`placement_cap`].
 /// Read once, for the run.
 fn copy_admit_reserve() -> Option<u64> {
+    if lmb() { return Some(0); }
     static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_COPY_ADMIT_RESERVE_MB")
             .ok()?
@@ -1079,6 +1143,7 @@ fn copy_admit_reserve() -> Option<u64> {
 /// unless the legacy cap is asked for, for XeFG presenting.
 /// (VODKA v0.7.7, GPL-3.0-or-later.)
 fn copy_upscaler() -> bool {
+    if lmb() { return crate::dlssfg::generated_each() > 0 || crate::xefg::presents(); }
     upscaler_on() || (copy_admit_reserve() != Some(0) && crate::xefg::presents())
 }
 

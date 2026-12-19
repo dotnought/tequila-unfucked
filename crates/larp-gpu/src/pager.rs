@@ -475,6 +475,7 @@ pub struct Title {
     pub used: usize,
     pub budget: usize,
     pub starved: usize,
+    pub pause: usize,
     pub peak: usize,
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
@@ -644,7 +645,12 @@ fn lower_categories() {
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    let asked = if crate::cardmem::lmb() && asked == 0 {
+        if physical == 0 || process == 0 || physical >= 10 << 30 { return; }
+        auto_category_target(0, process, physical, false).max(AUTO_FLOOR.min(process / 2) & !0xFFFF)
+    } else {
+        auto_category_target(asked, process, physical, nvidia_wine)
+    };
     if asked == 0 {
         return;
     }
@@ -663,6 +669,14 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    if crate::cardmem::lmb() {
+        // As for category writes, initialization is paused before the first allocation.
+        unsafe { (t.budget as *mut u64).write_volatile(asked) };
+        OWN.store(own, Relaxed);
+        LOWERED.store(asked, Relaxed);
+        tracing::info!(native_mb = own >> 20, pool_mb = asked >> 20, "LMB streaming pool lowered");
+        return;
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -695,6 +709,9 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         unsafe {
             c[0] = at.read_volatile();
             c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            if crate::cardmem::lmb() {
+                c[1] = c[1].max(c[0].min(16 << 20));
+            }
             at.write_volatile(c[1]);
         }
     }
@@ -811,7 +828,7 @@ fn unlock_stream_pool(reserved: u64) -> bool {
         return false;
     }
     // The kernel driver fails GPU mappings past ~3 GB of streaming there (`auto_category_target`).
-    if crate::host::on_wine() && larp_shader::emit::host_nvidia() {
+    if !crate::cardmem::lmb() && crate::host::on_wine() && larp_shader::emit::host_nvidia() {
         return false;
     }
     let t = title();
@@ -900,10 +917,12 @@ pub fn open(base: usize, len: usize) {
         ARENA.publish(base, len);
     }
     drop(lifecycle);
+    LOWERED.store(0, Relaxed);
+    CEILING.store(0, Relaxed);
     if !unlock_stream_pool(pages as u64 * PAGE as u64) {
         lower_categories();
     }
-    elastic_arm(pages as u64 * PAGE as u64);
+    if !crate::cardmem::lmb() { elastic_arm(pages as u64 * PAGE as u64); }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
@@ -929,6 +948,13 @@ fn title() -> &'static Title {
 }
 
 /// The title's lock, held while this lives.
+// LMB a712fff pool loans. Initialization runs before allocation. Thereafter
+// the title lock serializes these words and all changes to the title budget.
+static OWN: AtomicU64 = AtomicU64::new(0);
+static LOWERED: AtomicU64 = AtomicU64::new(0);
+static CEILING: AtomicU64 = AtomicU64::new(0);
+static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+
 struct Locked<'a>(&'a Title);
 
 impl Locked<'static> {
@@ -973,7 +999,47 @@ impl Locked<'_> {
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
     /// Checks additional committed bytes, not space reused in a small page.
+    fn set_budget(&self, budget: u64) {
+        // SAFETY: the live title counter is protected by this guard.
+        unsafe { (self.0.budget as *mut u64).write_volatile(budget) };
+    }
+
+    fn settle_loan(&self) -> Option<u64> {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 { return None; }
+        let used = self.used();
+        let aligned = used.saturating_add(0xffff) & !0xffff;
+        let budget = self.budget();
+        // SAFETY: the pause byte belongs to the same live title as the pool counters.
+        if self.0.pause == 0 || unsafe { (self.0.pause as *const u8).read_volatile() } & 2 == 0 {
+            CEILING.store(0, Relaxed);
+            let repaid = lowered.max(budget.min(aligned));
+            if repaid != budget { self.set_budget(repaid); }
+            return None;
+        }
+        let (look, room) = crate::cardmem::room();
+        let room = room?;
+        let mut ceiling = CEILING.load(Relaxed);
+        if ceiling == 0 || CEILING_LOOK.load(Relaxed) != look {
+            let fresh = (OWN.load(Relaxed).min(used.saturating_add(room)) & !0xffff).max(used);
+            ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+            CEILING.store(ceiling, Relaxed);
+            CEILING_LOOK.store(look, Relaxed);
+        }
+        let held = (ceiling & !0xffff).max(aligned);
+        if budget > held { self.set_budget(held); }
+        Some(ceiling)
+    }
+
     fn allows(&self, bytes: u64) -> bool {
+        if crate::cardmem::lmb() {
+            let ceiling = self.settle_loan();
+            if let (Some(need), Some(limit)) = (self.used().checked_add(bytes), ceiling)
+                && need > self.budget() && need <= (limit & !0xffff)
+            {
+                self.set_budget((need.saturating_add(64 << 20) & !0xffff).min(limit & !0xffff));
+            }
+        }
         if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
             return true;
         }
@@ -1931,7 +1997,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         };
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
+        let before = if crate::cardmem::lmb() {
+            t.settle_loan();
+            Some(t.budget())
+        } else { None };
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
+        if let Some(before) = before && !matches!(result, Handed::Done) && t.budget() > before {
+            // All partial reservations have been rolled back under both locks.
+            t.set_budget(before.max(t.used()));
+            t.settle_loan();
+        }
         let reclaim = matches!(result, Handed::ReclaimAndRetry);
         let limit = if reclaim { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
@@ -2130,6 +2205,7 @@ pub unsafe fn free_map(map: *mut u8) {
             unmap_block(at, bytes as usize, &mut unmapped);
         }
     }
+    if crate::cardmem::lmb() { t.settle_loan(); }
     let freed_budget = t.used() < used_before;
     st.warm.evict_over(cap, &mut st.pending_decommits);
     let pending = st.take_pending();
@@ -2545,6 +2621,7 @@ mod tests {
             unlock_fn: unlock as *const () as usize,
             used: (&raw mut used) as usize,
             budget: (&raw mut budget) as usize,
+            pause: 0,
             starved: (&raw mut starved) as usize,
             peak: (&raw mut peak) as usize,
             categories: 0,
@@ -3005,6 +3082,7 @@ mod tests {
                     unlock_fn: (test_unlock as extern "system" fn(usize)) as usize,
                     used: TEST_USED.as_ptr() as usize,
                     budget: TEST_BUDGET.as_ptr() as usize,
+                    pause: 0,
                     starved: TEST_STARVED.as_ptr() as usize,
                     peak: TEST_PEAK.as_ptr() as usize,
                     categories: TEST_CATEGORIES[0].as_ptr() as usize,

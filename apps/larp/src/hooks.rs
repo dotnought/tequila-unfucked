@@ -1299,6 +1299,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             used: base + p.used,
             budget: base + p.budget,
             starved: base + p.starved,
+            pause: base + p.pause,
             peak: base + p.peak,
             categories: base + p.categories,
         },

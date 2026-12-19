@@ -733,6 +733,7 @@ pub struct StreamPager {
     pub used: usize,
     pub budget: usize,
     pub starved: usize,
+    pub pause: usize,
     pub peak: usize,
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
@@ -1496,6 +1497,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         used: 0x98D_26D8,
         budget: 0x9C3_E060,
         starved: 0x98D_26D0,
+        pause: 0x744_6278, // sys_pause_update_q, streaming pause bit 1
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
         prereserved: 0x71B_F970,

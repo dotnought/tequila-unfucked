@@ -55,6 +55,7 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void, target: u64, used: u64, spill: i32);
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
@@ -89,8 +90,16 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
+pub(crate) fn trim_empty(card: Option<crate::cardmem::Figures>, spill: bool) {
+    let Some(Some(a)) = ALLOCATOR.get() else { return };
+    let (target, used) = card.map_or((0, 0), |f| (f.target(), f.used));
+    // SAFETY: process-lifetime allocator, each block is checked under the pool lock.
+    unsafe { larp_d3d12ma_trim_empty(a.raw, target, used, spill.into()) };
+}
+
 fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(crate::cardmem::lmb()) * 4
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -107,6 +116,14 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         && (8..=256).contains(&mb)
     {
         return mb << 20;
+    }
+    if crate::cardmem::lmb() {
+        return match adapter {
+            0 => BLOCK,
+            d if d < 7 << 30 => 16 << 20,
+            d if d < 10 << 30 => BLOCK_COMPACT,
+            _ => BLOCK,
+        };
     }
     match figures {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
@@ -146,7 +163,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
     let figures = crate::cardmem::figures();
-    let adapter = if figures.is_none() && crate::cardmem::small_card_headroom() { host.adapter_memory() } else { 0 };
+    let adapter = if crate::cardmem::lmb() || (figures.is_none() && crate::cardmem::small_card_headroom()) { host.adapter_memory() } else { 0 };
     let block = select_block_size(override_mb.as_deref(), figures, adapter);
     ALLOCATOR
         .get_or_init(|| {

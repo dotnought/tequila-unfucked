@@ -860,6 +860,31 @@ impl Attempt<'_> {
     }
 }
 
+thread_local! {
+    static HYDRATION: std::cell::Cell<Option<(u64, fn() -> bool)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn cached_only<T>(remaining: &mut u64, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { HYDRATION.set(None); }
+    }
+    let _reset = Reset;
+    HYDRATION.set(Some((*remaining, idle)));
+    let (made, _) = unless_on_disk(false, make);
+    *remaining = HYDRATION.get().unwrap().0;
+    made
+}
+
+fn hydration_blob(name: &str, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path_of(entries()?, name)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + HEADER as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > limit as usize + HEADER { return None; }
+    Some(bytes)
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
@@ -875,6 +900,22 @@ pub(super) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    if let Some((remaining, idle)) = HYDRATION.get() {
+        if remaining != 0 && idle()
+            && let Some(bytes) = hydration_blob(name, remaining.min(16 << 20))
+            && let Some(payload) = validated_payload(&bytes)
+            && idle()
+        {
+            HYDRATION.set(Some((remaining - payload.len() as u64, idle)));
+            let _call = call("hydrate", name);
+            if let Ok(pso) = create(Attempt { name, cached: Some(payload) }) {
+                LOADED.fetch_add(1, Relaxed);
+                return Ok(pso);
+            }
+        }
+        WARMING.set((false, true));
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
             let created = Instant::now();

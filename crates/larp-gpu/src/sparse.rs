@@ -91,6 +91,7 @@ fn idle_timeout_for(level: u32, recovering: bool, over_budget: impl FnOnce() -> 
 }
 
 fn idle_timeout_us() -> u64 {
+    if crate::cardmem::lmb() { return NORMAL_IDLE_US; }
     idle_timeout_for(crate::cardmem::pressure_level(), crate::cardmem::recovering(), || {
         // Avoid taking the card figures lock on every calm submission.
         // Like cardmem's frame sample, expire the hint even if frames stop.
@@ -376,7 +377,13 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let kind = if crate::heaps::lmb_small() {
+                match self.class {
+                    Class::Positions => crate::heaps::Kind::CardTilesFixed,
+                    Class::Structures | Class::Geometry => crate::heaps::Kind::CardGeometryTiles,
+                }
+            } else { crate::heaps::Kind::Card };
+            match crate::heaps::tiles(&host.device, kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

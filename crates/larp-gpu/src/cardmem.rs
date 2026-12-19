@@ -222,14 +222,17 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// first call of a frame and after [`HELD`] where none begins.
 fn look() -> (Option<Figures>, u64, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    (l.figures, l.heaps, l.placed)
+    let trim = refresh_look(&mut l);
+    let snapshot = (l.figures, l.heaps, l.placed);
+    drop(l);
+    if trim { crate::texheap::trim_empty(snapshot.0, false); }
+    snapshot
 }
 
-fn refresh_look(l: &mut Look) {
+fn refresh_look(l: &mut Look) -> bool {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return;
+        return false;
     }
     l.figures = fresh_figures();
     if lmb() {
@@ -243,6 +246,7 @@ fn refresh_look(l: &mut Look) {
     if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    lmb()
 }
 
 /// A zero budget gives no pressure signal. Keep the raw sample for accounting.
@@ -721,6 +725,14 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
     }
 }
 
+// Consume on submission as in a712fff. Tequila's submission can hold
+// queue locks, so release driver resources on the existing trim thread.
+pub(crate) fn dispatch_lmb_spill() {
+    if SPILL_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) && trim_spill_now() == SpillTrim::Started {
+        SPILL_TRIMS.fetch_add(1, Relaxed);
+    }
+}
+
 /// Gives back what the layer holds only as caches: empty small-buffer heaps
 /// past a couple, cold empty card heaps (the pressure sweep's, aimed by the
 /// recovery), idle read buffers and idle detile scratch arenas. Never the
@@ -731,9 +743,9 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 fn trim_spill_caches() {
     if lmb() {
         crate::texheap::trim_empty(None, true);
+        let _ = crate::rt::trim_spare_slabs();
         crate::mips::trim_lmb();
         crate::heaps::trim_idle_card_spare();
-        let _ = crate::rt::trim_spare_slabs();
         crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
         return;
     }
@@ -864,10 +876,16 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     if lmb() {
-        // Dispatch outside LOOK and allocator locks, on Tequila's normal maintenance path.
-        crate::texheap::trim_empty(card, false);
-        if SPILL_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) && trim_spill_now() == SpillTrim::Started {
-            SPILL_TRIMS.fetch_add(1, Relaxed);
+        // Observe the same diagnostic window even before the title pool opens.
+        // Do not step pressure, elastic sizing or recovery in this mode.
+        let Ok(mut g) = PRESSURE.try_lock() else { return };
+        let (_, seen, window, _) = &mut *g;
+        let (budget_total, space_total, used, budget) = crate::pager::pressure_sample().unwrap_or_default();
+        let delta = seen.sample(budget_total, space_total);
+        let refused = delta.budget.saturating_add(delta.space);
+        if let Some((f, interval)) = window.observe(frame, card, refused) {
+            drop(g);
+            summary(0, used, budget, refused, f, interval);
         }
         return;
     }
@@ -1008,7 +1026,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         spill_trims = SPILL_TRIMS.load(Relaxed),
         pc_shared_mb = mb(SHARED_USED.load(Relaxed)),
         no_pool_mb = mb(no_pool),
-        cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
+        cold_pipelines_wanted = !lmb() && cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
@@ -1122,13 +1140,13 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, bytes: u64) -> b
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, copy_upscaler(), copy_admit_reserve()) {
-        return false;
-    }
-    look.placed += bytes;
-    true
+    let trim = refresh_look(&mut look);
+    let card = look.figures;
+    let allowed = card.is_none_or(|f| bytes <= placement_room_since(f, look.placed, copy_upscaler(), copy_admit_reserve()));
+    if allowed && card.is_some() { look.placed += bytes; }
+    drop(look);
+    if trim { crate::texheap::trim_empty(card, false); }
+    allowed
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
@@ -1224,9 +1242,8 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 }
 
 fn placement_room() -> u64 {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, copy_upscaler(), copy_admit_reserve()))
+    let (card, _, placed) = look();
+    card.map_or(0, |f| placement_room_since(f, placed, copy_upscaler(), copy_admit_reserve()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the

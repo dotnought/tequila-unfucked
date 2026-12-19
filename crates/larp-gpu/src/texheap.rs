@@ -93,14 +93,23 @@ fn narrow_search() -> bool {
 
 pub(crate) fn trim_empty(card: Option<crate::cardmem::Figures>, spill: bool) {
     let Some(Some(a)) = ALLOCATOR.get() else { return };
+    // Normal and spill trims must serialize the whole count-to-release operation.
+    static TRIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _trim = TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (target, used) = card.map_or((0, 0), |f| (f.target(), f.used));
     // SAFETY: process-lifetime allocator, each block is checked under the pool lock.
     unsafe { larp_d3d12ma_trim_empty(a.raw, target, used, spill.into()) };
 }
 
+fn lmb_best_fit() -> bool {
+    std::env::var("LARP_TEXHEAP_FIT").ok().filter(|v| !v.is_empty())
+        .map_or_else(|| crate::heaps::dedicated() < 19_968 << 20, |v| v != "0")
+}
+
 fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
         | u32::from(crate::cardmem::lmb()) * 4
+        | u32::from(crate::cardmem::lmb() && !lmb_best_fit()) * 8
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -112,7 +121,7 @@ const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>, adapter: u64) -> u64 {
-    if let Some(raw) = override_mb
+    if !crate::cardmem::lmb() && let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {

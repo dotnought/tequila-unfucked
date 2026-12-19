@@ -188,6 +188,7 @@ pub(crate) fn note_room(figures: Option<crate::cardmem::Figures>) {
 }
 
 fn room() -> Option<u64> {
+    if crate::cardmem::lmb() { return crate::cardmem::room().1; }
     Some(ROOM.load(Ordering::Relaxed)).filter(|&r| r != u64::MAX)
 }
 

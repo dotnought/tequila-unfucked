@@ -187,6 +187,10 @@ pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windo
 /// A placed buffer starts in COMMON and owns its heap through the last
 /// GPU reference. The caller fills the write-combined mapping sequentially.
 pub(crate) fn mapped_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
+    mapped_buffer_in(device, desc, crate::hostmem::Pool::Upload)
+}
+
+pub(crate) fn mapped_buffer_in(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, pool: crate::hostmem::Pool) -> Option<(ID3D12Resource, *mut u8)> {
     const HEAP_KEY: GUID = GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
     let heap = create_cpu_visible_heap(device, desc.Width).ok()?;
     let mut buffer: Option<ID3D12Resource> = None;
@@ -208,7 +212,10 @@ pub(crate) fn mapped_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
             Type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
         };
-        crate::hostmem::committed(crate::hostmem::Pool::Upload, &reported, &buffer);
+        crate::hostmem::committed(pool, &reported, &buffer);
+        if crate::cardmem::lmb() {
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Elevated);
+        }
         Some((buffer, data.cast()))
     }
 }

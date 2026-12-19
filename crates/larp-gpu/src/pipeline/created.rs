@@ -919,6 +919,7 @@ pub(crate) fn quads() -> HashSet<String> {
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
     let keys = read_keys(&dir.join(DRAWN_FILE));
+    if crate::cardmem::lmb() { return keys; }
     let asked = std::env::var("LARP_DRAWN_KEEP_RUNS").ok();
     let Some(keep) = keep_runs(crate::cardmem::figures().map(|f| f.budget), asked.as_deref()) else {
         return keys;

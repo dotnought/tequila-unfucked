@@ -5349,7 +5349,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// [`SPARE_MOST_TIGHT`] on tight-budget GPUs) and without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = if crate::cardmem::lmb() { 128 << 20 } else if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
@@ -5380,6 +5380,7 @@ fn trim_scratch<T>(spare: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], frame: u64, 
 /// If the worker is busy or unavailable the sweep is skipped, never done on
 /// the submitting thread.
 fn trim_idle_spares() {
+    if crate::cardmem::lmb() { return; }
     static PRESSURE: AtomicBool = AtomicBool::new(false);
     let active_trim = bind_spare_trim();
     let idle_trim = spare_idle_trim();
@@ -20626,7 +20627,10 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.card_mapped_supported() {
+        let upload = self.card_mapped_supported();
+        if !upload && !(crate::cardmem::lmb() && crate::nvapi::cvv_asked()
+            && larp_shader::emit::host_nvidia() && self.adapter_memory() > 0
+            && crate::nvapi::cpu_visible_vidmem(&self.device).is_some_and(crate::nvapi::has_expanded_bar)) {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -20641,6 +20645,9 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
+        if !upload {
+            return crate::nvapi::mapped_buffer_in(&self.device, &desc, pool);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.

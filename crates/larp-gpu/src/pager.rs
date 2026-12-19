@@ -147,6 +147,7 @@ fn configured_warm_cap() -> u64 {
 /// Sample before acquiring either pager lock. Contenders reuse the last
 /// sample instead of waiting on a system query.
 fn cached_warm_cap() -> u64 {
+    if crate::cardmem::lmb() { return 0; }
     #[cfg(test)]
     {
         let headroom = TEST_HEADROOM.load(Relaxed);
@@ -319,6 +320,7 @@ fn finish_decommits(batch: Option<PendingBatch>) {
 /// address-space lock and the TLB shootdowns across every core it costs)
 /// for pages it has given back.
 fn bg_decommit_on() -> bool {
+    if crate::cardmem::lmb() { return false; }
     #[cfg(test)]
     {
         tests::TEST_BG_DECOMMIT.load(Relaxed)
@@ -749,6 +751,9 @@ static MIP_CLAMP_INSTALLED: AtomicBool = AtomicBool::new(false);
 static STREAM_POOL_UNLOCK_APPLIED: AtomicBool = AtomicBool::new(false);
 
 fn parse_stream_pool_12g(raw: Option<&str>) -> bool {
+    if crate::cardmem::lmb() {
+        return raw.is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    }
     raw.map(str::trim).is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
@@ -917,6 +922,7 @@ pub fn open(base: usize, len: usize) {
         ARENA.publish(base, len);
     }
     drop(lifecycle);
+    PAUSE_ACTIVE.store(false, Relaxed);
     LOWERED.store(0, Relaxed);
     CEILING.store(0, Relaxed);
     if !unlock_stream_pool(pages as u64 * PAGE as u64) {
@@ -955,7 +961,10 @@ static LOWERED: AtomicU64 = AtomicU64::new(0);
 static CEILING: AtomicU64 = AtomicU64::new(0);
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
 
-struct Locked<'a>(&'a Title);
+// A blind pause has no ceiling, but its end must still wake parked workers.
+static PAUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct Locked<'a>(&'a Title, std::cell::Cell<bool>);
 
 impl Locked<'static> {
     fn take() -> Self {
@@ -963,7 +972,7 @@ impl Locked<'static> {
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
-        Locked(t)
+        Locked(t, std::cell::Cell::new(false))
     }
 }
 
@@ -972,6 +981,9 @@ impl Drop for Locked<'_> {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
+        if self.1.get() {
+            notify_freed(true, FreedSlots::default());
+        }
     }
 }
 
@@ -1011,10 +1023,16 @@ impl Locked<'_> {
         let aligned = used.saturating_add(0xffff) & !0xffff;
         let budget = self.budget();
         // SAFETY: the pause byte belongs to the same live title as the pool counters.
-        if self.0.pause == 0 || unsafe { (self.0.pause as *const u8).read_volatile() } & 2 == 0 {
+        let paused = self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & 2 != 0;
+        let was_paused = PAUSE_ACTIVE.swap(paused, Relaxed);
+        if !paused {
+            if was_paused { self.1.set(true); }
             CEILING.store(0, Relaxed);
             let repaid = lowered.max(budget.min(aligned));
-            if repaid != budget { self.set_budget(repaid); }
+            if repaid != budget {
+                self.set_budget(repaid);
+                self.1.set(true);
+            }
             return None;
         }
         let (look, room) = crate::cardmem::room();
@@ -1032,7 +1050,7 @@ impl Locked<'_> {
     }
 
     fn allows(&self, bytes: u64) -> bool {
-        if crate::cardmem::lmb() {
+        if crate::cardmem::lmb() && self.used().checked_add(bytes).is_none_or(|n| n > self.budget()) {
             let ceiling = self.settle_loan();
             if let (Some(need), Some(limit)) = (self.used().checked_add(bytes), ceiling)
                 && need > self.budget() && need <= (limit & !0xffff)
@@ -1708,9 +1726,7 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
-    #[cfg(test)]
     waiters: [AtomicUsize; N],
-    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1718,9 +1734,7 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
-            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
-            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -1737,15 +1751,13 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
-        #[cfg(test)]
-        if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
+        if (cfg!(test) || crate::cardmem::lmb() && refusal_park()) && self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
             self.wait.1.notify_all();
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -1814,7 +1826,6 @@ impl RefusalKind {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -1867,6 +1878,10 @@ fn parse_refusal_park(raw: Option<&str>) -> bool {
 fn refusal_park() -> bool {
     static PARK: OnceLock<bool> = OnceLock::new();
     *PARK.get_or_init(|| {
+        if crate::cardmem::lmb() {
+            return std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v|
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        }
         let park = parse_refusal_park(std::env::var("LARP_REFUSAL_PARK").ok().as_deref());
         if !park {
             tracing::info!("streamed memory: sustained refusals keep yielding (LARP_REFUSAL_PARK=0)");
@@ -1899,7 +1914,12 @@ thread_local! {
     static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static LMB_STREAK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn reset_refusal_spin() {
+    if crate::cardmem::lmb() { LMB_STREAK.set(0); }
     if REFUSAL_SPIN_ACTIVE.replace(false) {
         REFUSAL_SPIN.with(|cell| {
             for spin in cell.borrow_mut().iter_mut() {
@@ -1909,10 +1929,8 @@ fn reset_refusal_spin() {
     }
 }
 
-#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
-#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -1920,7 +1938,6 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
-#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -1996,19 +2013,22 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             return false;
         };
         st.warm_cap = cap;
-        // SAFETY: the caller's map, with the title's lock held.
-        let was_paused = CEILING.load(Relaxed) != 0;
         let before = if crate::cardmem::lmb() {
             t.settle_loan();
             Some(t.budget())
         } else { None };
+        // SAFETY: the caller's map, with the title lock held.
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
+        // Capture the generation before settlement and before either unlock.
+        let refused_epoch = match &result {
+            Handed::Refused(kind) if before.is_some() => Some(kind.epoch()),
+            _ => None,
+        };
         if let Some(before) = before && !matches!(result, Handed::Done) && t.budget() > before {
             // All partial reservations have been rolled back under both locks.
             t.set_budget(before.max(t.used()));
         }
         if before.is_some() { t.settle_loan(); }
-        let resumed = was_paused && CEILING.load(Relaxed) == 0;
         let reclaim = matches!(result, Handed::ReclaimAndRetry);
         let limit = if reclaim { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
@@ -2018,7 +2038,6 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // A map that found no room retries once what was given back is
         // in the buddy again: here, and what the decommitter holds.
 
-        if resumed { notify_freed(true, FreedSlots::default()); }
         decommit_off_thread(pending, reclaim || decommit_urgent());
         if reclaim {
             flush_bg_decommits();
@@ -2030,7 +2049,19 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
             Handed::ReclaimAndRetry => continue,
             Handed::Refused(kind) => {
-                backoff_refusal(kind);
+                if let Some(epoch) = refused_epoch {
+                    let streak = LMB_STREAK.get().saturating_add(1);
+                    LMB_STREAK.set(streak);
+                    if streak > REFUSAL_SPIN_THRESHOLD {
+                        if refusal_park() {
+                            kind.wait_timeout_with_hook(epoch, Duration::from_millis(1), || {});
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                } else {
+                    backoff_refusal(kind);
+                }
                 return false;
             }
         }
@@ -2220,10 +2251,12 @@ pub unsafe fn free_map(map: *mut u8) {
     st.warm.evict_over(cap, &mut st.pending_decommits);
     let pending = st.take_pending();
     drop(g);
+    // Combine settlement and slot notifications once, after unlocking.
+    let settled = t.1.replace(false);
     drop(t);
     unmapped.finish();
     decommit_off_thread(pending, decommit_urgent());
-    notify_freed(freed_budget, freed_slots);
+    notify_freed(freed_budget || settled, freed_slots);
 }
 
 /// What the GPU blocks a release unmapped still owe the layer once the
@@ -2637,7 +2670,7 @@ mod tests {
             categories: 0,
         };
         // This isolated pool has no concurrent users and needs no title lock.
-        let t = Locked(&title);
+        let t = Locked(&title, std::cell::Cell::new(false));
         let mut st = State::new(arena.0 as usize, pages);
         test(&t, &mut st);
         assert!(t.used() <= t.budget());

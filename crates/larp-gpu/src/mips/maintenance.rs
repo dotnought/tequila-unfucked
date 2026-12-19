@@ -54,6 +54,10 @@ impl Caller {
 /// inline submission-thread placement with a tight per-frame time budget.
 pub(super) fn submit(frame: u64) {
     static WORKER: OnceLock<Option<Ahead<()>>> = OnceLock::new();
+    if crate::cardmem::lmb() {
+        submit_lmb(frame);
+        return;
+    }
     if LAST_REQUEST.load(Relaxed) == frame {
         return;
     }
@@ -138,6 +142,101 @@ fn timing() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LARP_COMPACT_TIMING").as_deref() == Ok("1"))
 }
 
+fn relocate(host: &crate::host::Host, source: &Hosted) -> Result<Attempt, Refusal> {
+    let Some(old) = source.made() else {
+        return Ok(Attempt::Skip);
+    };
+    let Some(count) = single_plane_subresources(source.desc()) else {
+        return Ok(Attempt::Skip);
+    };
+    let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
+        COMPACTED[3].fetch_add(1, Relaxed);
+        // SAFETY: synchronous result of this thread's relocation.
+        return Err(match unsafe { larp_d3d12ma_last_refusal() } {
+            1 => Refusal::NoFit,
+            2 => Refusal::Rejected,
+            _ => Refusal::Driver,
+        });
+    };
+    Ok(Attempt::Placed(source.moved(texture, bytes), count, bytes))
+}
+
+// LMB a712fff counts submissions, including repeated submissions in one frame.
+// Only placement runs on the worker. Publication retains Tequila's revalidation
+// and copy ordering on the submitting thread.
+fn submit_lmb(frame: u64) {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static WORKER: OnceLock<Option<Ahead<()>>> = OnceLock::new();
+    if LAST_TRIM.load(Relaxed) != frame {
+        try_trim(&MIPS, &LAST_TRIM, frame);
+    }
+    if current_compaction_mode() != CompactionMode::Worker { return; }
+    publish_ready(&READY, &MIPS);
+    if LOOKS.fetch_add(1, Relaxed).is_multiple_of(24)
+        && let Some(worker) = WORKER.get_or_init(|| {
+            let state = std::cell::RefCell::new(LmbCompaction::default());
+            Ahead::start("larp-mip-compaction", 1, move |()| state.borrow_mut().prepare())
+        })
+    {
+        let _ = worker.give(());
+    }
+}
+
+#[derive(Default)]
+struct LmbCompaction {
+    active: bool,
+    cooled: HashMap<u64, u64>,
+}
+
+impl LmbCompaction {
+    fn wanted(&mut self, pooled: u64, taken: u64, block: u64, over: bool) -> bool {
+        let free = pooled.saturating_sub(taken);
+        let (blocks, divisor) = if self.active { (2, 8) } else { (3, 5) };
+        self.active = block != 0 && pooled != 0 && free >= block * blocks
+            && (over || free >= pooled.div_ceil(divisor));
+        self.active
+    }
+
+    fn prepare(&mut self) {
+        if !READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+        let Some(host) = crate::host::made_host() else { return };
+        let Some([_, pooled, all, taken]) = crate::texheap::block_usage() else { return };
+        let taken = taken.saturating_sub(all.saturating_sub(pooled));
+        let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+        if !self.wanted(pooled, taken, crate::texheap::block(), over) { return; }
+        let Some((ids, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+        if ids.is_empty() || free == 0 { return; }
+        let Some(order) = candidates(&MIPS, &ids, Caller::Worker) else { return };
+        let now = crate::host::started();
+        self.cooled.retain(|_, until| *until > now);
+        let mut placed = Vec::new();
+        let (mut bytes, mut refused) = (0u64, 0u32);
+        for source in order {
+            // LMB checks the byte threshold before the next whole texture.
+            if placed.len() >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES
+                || refused >= COMPACT_MOST_REFUSED { break; }
+            let heap = source.hosted.heap();
+            if self.cooled.contains_key(&heap) { continue; }
+            match relocate(host, &source.hosted) {
+                Ok(Attempt::Placed(destination, count, size)) => {
+                    bytes += size;
+                    placed.push(Placement { source, destination, count, bytes: size });
+                }
+                Ok(Attempt::Skip) => {}
+                Ok(Attempt::Refused) | Err(_) => {
+                    refused += 1;
+                    if heap != 0 { self.cooled.insert(heap, now.saturating_add(120)); }
+                }
+            }
+        }
+        if placed.is_empty() {
+            if refused != 0 { self.active = false; }
+        } else {
+            *READY.lock().unwrap_or_else(|e| e.into_inner()) = placed;
+        }
+    }
+}
+
 fn prepare(caller: Caller) {
     #[cfg(feature = "replay")]
     let start = timing().then(std::time::Instant::now);
@@ -158,24 +257,7 @@ fn prepare(caller: Caller) {
     static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
     let limits = Limits::for_pass(caller, sparse.pressure);
-    let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
-        let Some(old) = source.made() else {
-            return Ok(Attempt::Skip);
-        };
-        let Some(count) = single_plane_subresources(source.desc()) else {
-            return Ok(Attempt::Skip);
-        };
-        let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
-            COMPACTED[3].fetch_add(1, Relaxed);
-            // SAFETY: synchronous result of this thread's relocation.
-            return Err(match unsafe { larp_d3d12ma_last_refusal() } {
-                1 => Refusal::NoFit,
-                2 => Refusal::Rejected,
-                _ => Refusal::Driver,
-            });
-        };
-        Ok(Attempt::Placed(source.moved(texture, bytes), count, bytes))
-    });
+    let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| relocate(host, source));
     drop(history);
     #[cfg(feature = "replay")]
     if let (Some(start), Some(allocating)) = (start, allocating) {
@@ -785,3 +867,39 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod lmb_tests {
+    use super::LmbCompaction;
+    const B: u64 = 32 << 20;
+
+    fn compaction_step(active: bool, heaps: u64, taken: u64, block: u64, over: bool) -> bool {
+        LmbCompaction { active, ..Default::default() }.wanted(heaps, taken, block, over)
+    }
+
+    #[test]
+    fn hysteresis_enters_at_a_fifth_and_three_heaps_and_leaves_under_an_eighth_or_two_heaps() {
+        let cases: [(bool, u64, u64, bool, bool); 14] = [
+            (false, 20 * B, 20 * B, false, false),
+            (false, 20 * B, 19 * B, false, false),
+            (false, 15 * B, 12 * B, false, true),
+            (false, 16 * B, 13 * B, false, false),
+            (false, 15 * B, 13 * B, false, false),
+            (false, 37 * B, 16 * B, false, true),
+            (false, 40 * B, 37 * B, false, false),
+            (false, 40 * B, 37 * B, true, true),
+            (false, 40 * B, 38 * B, true, false),
+            (true, 16 * B, 14 * B, false, true),
+            (true, 17 * B, 15 * B, false, false),
+            (true, 40 * B, 38 * B, true, true),
+            (true, 40 * B, 39 * B, true, false),
+            (true, 40 * B, 35 * B, false, true),
+        ];
+        for (i, (active, heaps, taken, over, want)) in cases.into_iter().enumerate() {
+            assert_eq!(compaction_step(active, heaps, taken, B, over), want, "case {i}");
+        }
+        assert!(!compaction_step(false, 0, 0, B, true));
+        assert!(!compaction_step(true, 10 * B, 0, 0, true));
+    }
+}

@@ -2251,17 +2251,22 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    // Tequila rechecks the references under the write lock. Apply the
+    // shorter timeout to GPU copies only on both checks.
+    let lmb = crate::cardmem::lmb();
+    let tight = lmb && crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    let timeout = |s: &Shadow, ms: u64| if tight && (s.mapped || s.card.is_some()) { ms.min(2_000) } else { ms };
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
         },
         |s, idle_ms| {
             !s.owned
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
                 && unreferenced(s)
         },
         retire_idle,
@@ -2289,6 +2294,7 @@ fn unreferenced(s: &Shadow) -> bool {
 /// [`CARD_PRESSED_IDLE_MS`] while the card's memory in use passes 60% of
 /// its budget (`crate::cardmem`; windows the CPU writes may be in it).
 fn idle_ms(available: Option<u64>) -> u64 {
+    if crate::cardmem::lmb() { return crate::host::ram_idle_ms(available); }
     idle_ms_on_card(crate::host::ram_idle_ms(available), crate::cardmem::figures())
 }
 

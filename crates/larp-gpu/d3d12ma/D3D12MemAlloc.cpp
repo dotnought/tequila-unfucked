@@ -5846,7 +5846,15 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    HRESULT AllocateDenser(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** pAllocation);
     bool m_RetainEmpty = false;
+    size_t m_EmptyBlockCount = 0; // LMB fixed texture pools, protected by m_Mutex.
     size_t EmptyBlocks(UINT64* oldest);
     bool ReleaseOldestEmptyBlock();
 
@@ -8716,6 +8724,55 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+// LMB 0.6.2 a712fff: search existing denser blocks under the pool lock.
+HRESULT BlockVector::AllocateDenser(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** pAllocation)
+{
+    if (m_PreferredBlockSize < D3D12MA_DEBUG_MARGIN || size > m_PreferredBlockSize - D3D12MA_DEBUG_MARGIN ||
+        alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > m_PreferredBlockSize)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    SortByFreeSize();
+
+    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+        D3D12MA_ASSERT(pCurrBlock);
+        if (pCurrBlock->GetHeap() == excludeHeap || pCurrBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pCurrBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken < minTakenBytes)
+        {
+            continue;
+        }
+        HRESULT hr = AllocateFromBlock(
+            pCurrBlock,
+            size,
+            alignment,
+            allocDesc.Flags,
+            allocDesc.pPrivateData,
+            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+            pAllocation);
+        if (SUCCEEDED(hr))
+        {
+            return hr;
+        }
+    }
+    return E_OUTOFMEMORY;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8742,7 +8799,10 @@ void BlockVector::Free(Allocation* hAllocation)
         if (m_RetainEmpty)
         {
             if (pBlock->m_pMetadata->IsEmpty())
+            {
+                ++m_EmptyBlockCount;
                 pBlock->m_EmptySinceMs = GetTickCount64();
+            }
             IncrementallySortBlocks();
             return;
         }
@@ -9101,7 +9161,14 @@ HRESULT BlockVector::CommitAllocationRequest(
 {
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
-        m_HasEmptyBlock = false;
+    {
+        if (m_RetainEmpty)
+        {
+            D3D12MA_ASSERT(m_EmptyBlockCount > 0);
+            --m_EmptyBlockCount;
+        }
+        else m_HasEmptyBlock = false;
+    }
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -9136,6 +9203,11 @@ HRESULT BlockVector::CreateBlock(
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
     m_Blocks.push_back(pBlock);
+    if (m_RetainEmpty)
+    {
+        ++m_EmptyBlockCount;
+        pBlock->m_EmptySinceMs = GetTickCount64();
+    }
     if (pNewBlockIndex != NULL)
     {
         *pNewBlockIndex = m_Blocks.size() - 1;
@@ -10207,6 +10279,37 @@ LPCWSTR Pool::GetName() const
     return m_Pimpl->GetName();
 }
 
+// LMB 0.6.2 a712fff: search existing denser blocks under the pool lock.
+HRESULT Pool::AllocateDenser(
+    const ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** ppAllocation)
+{
+    if (ppAllocation)
+    {
+        *ppAllocation = NULL;
+    }
+    if (!pAllocDesc || !pAllocInfo || !ppAllocation || pAllocInfo->SizeInBytes == 0 ||
+        pAllocInfo->SizeInBytes == UINT64_MAX)
+    {
+        return E_INVALIDARG;
+    }
+    const UINT64 alignment = pAllocInfo->Alignment ? pAllocInfo->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if ((alignment & (alignment - 1)) != 0)
+    {
+        return E_INVALIDARG;
+    }
+    BlockVector* const bv = m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        return E_FAIL;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return bv->AllocateDenser(pAllocInfo->SizeInBytes, alignment, *pAllocDesc, excludeHeap, minTakenBytes, ppAllocation);
+}
+
 void Pool::RetainEmptyBlocks() { m_Pimpl->GetBlockVector()->m_RetainEmpty = true; }
 size_t Pool::EmptyBlocks(UINT64* oldest) { return m_Pimpl->GetBlockVector()->EmptyBlocks(oldest); }
 BOOL Pool::ReleaseOldestEmptyBlock() { return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock(); }
@@ -10214,16 +10317,16 @@ BOOL Pool::ReleaseOldestEmptyBlock() { return m_Pimpl->GetBlockVector()->Release
 size_t BlockVector::EmptyBlocks(UINT64* oldest)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
-    size_t count = 0;
+    if (!oldest) return m_EmptyBlockCount;
     *oldest = UINT64_MAX;
+    if (!m_EmptyBlockCount) return 0;
     for (size_t i = 0; i < m_Blocks.size(); ++i)
     {
         NormalBlock* block = m_Blocks[i];
         if (!block->m_pMetadata->IsEmpty()) continue;
-        ++count;
         if (block->m_EmptySinceMs < *oldest) *oldest = block->m_EmptySinceMs;
     }
-    return count;
+    return m_EmptyBlockCount;
 }
 
 bool BlockVector::ReleaseOldestEmptyBlock()
@@ -10240,6 +10343,7 @@ bool BlockVector::ReleaseOldestEmptyBlock()
         if (oldest == SIZE_MAX) return false;
         released = m_Blocks[oldest];
         m_Blocks.remove(oldest);
+        --m_EmptyBlockCount;
     }
     D3D12MA_DELETE(m_hAllocator->GetAllocs(), released);
     return true;

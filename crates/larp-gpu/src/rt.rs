@@ -1418,7 +1418,9 @@ struct RtHost {
 impl RtHost {
     fn detect(wine: bool, nvidia: bool) -> Self {
         let setting = std::env::var("LARP_RT_COMPACT_PREBUILT").ok();
-        let compact_prebuilt_rt = compact_prebuilt_for(nvidia, wine, setting.as_deref());
+        let compact_prebuilt_rt = if crate::cardmem::lmb() {
+            own_compaction_for(std::env::var("LARP_RT_OWN_COMPACTION").ok().as_deref(), !larp_shader::emit::host_is_amd())
+        } else { compact_prebuilt_for(nvidia, wine, setting.as_deref()) };
         tracing::info!(compact_prebuilt_rt, "host ray tracing: prebuilt BLAS compaction (LARP_RT_COMPACT_PREBUILT)");
         Self { wine, nvidia, compact_prebuilt_rt }
     }
@@ -3235,6 +3237,7 @@ const SLAB_OWN: u64 = SLAB / 2;
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
+    compact: bool,
     resource: ID3D12Resource,
     gpu: u64,
     len: u64,
@@ -3272,7 +3275,14 @@ static SLABS: Mutex<Slabs> =
 /// (GPL-3.0-or-later).
 fn spare_slabs() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| parse_spare_slabs(std::env::var("LARP_RT_SPARE_SLABS").ok().as_deref()))
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_SPARE_SLABS").ok();
+        if crate::cardmem::lmb() {
+            raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(SPARE_SLABS_DEFAULT, |n| n.min(32))
+        } else {
+            parse_spare_slabs(raw.as_deref())
+        }
+    })
 }
 
 const SPARE_SLABS_DEFAULT: usize = 4;
@@ -3288,6 +3298,17 @@ impl Slabs {
     /// Keeps an emptied `slab` as a spare if it is a shared one and there is
     /// room (`most`); else gives it back to be retired.
     fn keep_spare(&mut self, mut slab: Slab, most: usize) -> Option<Slab> {
+        if crate::cardmem::lmb() {
+            if slab.used != 0 || crate::heaps::lmb_small() || (slab.own && slab.compact) {
+                return Some(slab);
+            }
+            let cap = if slab.own { 4 } else { most };
+            let held = self.spares.iter().filter(|b| b.own == slab.own && b.compact == slab.compact).count();
+            if held >= cap { return Some(slab); }
+            slab.free = Runs::new(slab.len);
+            self.spares.push(slab);
+            return None;
+        }
         if slab.own || slab.used != 0 || self.spares.len() >= most {
             return Some(slab);
         }
@@ -3361,42 +3382,78 @@ struct Lease {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
 
+fn oversized_slab_capacity(len: u64, regular_slab: u64) -> u64 {
+    let aligned = len.max(1).next_multiple_of(256);
+    let step = (regular_slab / 8).clamp(256 << 10, 512 << 10);
+    let padded = aligned.saturating_add(aligned / 8);
+    padded.checked_next_multiple_of(step).unwrap_or(aligned)
+}
+
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool) -> Option<Lease> {
-        Self::take_with(size, title, |whole, own| {
+        Self::allocate(size, title, false)
+    }
+
+    fn allocate(size: u64, title: bool, compact: bool) -> Option<Lease> {
+        Self::take_from(size, title, compact, |whole, own| {
             let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
             crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
             Some(resource)
         })
     }
 
+    #[cfg(test)]
     fn take_with(size: u64, title: bool, make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>) -> Option<Lease> {
+        Self::take_from(size, title, false, make)
+    }
+
+    fn take_from(size: u64, title: bool, compact: bool, make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>) -> Option<Lease> {
+        let lmb = crate::cardmem::lmb();
+        let regular = if crate::heaps::lmb_small() { 2 << 20 } else { SLAB };
+        let threshold = if lmb { regular / 2 } else { SLAB_OWN };
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if len > threshold {
             None
         } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            s.by_id.iter_mut().filter(|(_, b)| !lmb || (b.compact == compact && !b.own)).find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let spare = if len > SLAB_OWN { None } else { s.spares.pop() };
+                let spare = if !lmb {
+                    if len > threshold { None } else { s.spares.pop() }
+                } else if len <= threshold {
+                    s.spares.iter().rposition(|b| !b.own && b.compact == compact).map(|i| s.spares.remove(i))
+                } else if compact {
+                    None
+                } else {
+                    let index = s.spares.iter().enumerate()
+                        .filter(|(_, b)| b.own && b.len >= len && b.len <= len.saturating_mul(2))
+                        .min_by_key(|(_, b)| b.len).map(|(i, _)| i)
+                        .or_else(|| s.spares.iter().rposition(|b| !b.compact && !b.own && b.len >= len));
+                    index.map(|i| s.spares.swap_remove(i))
+                };
                 let mut slab = match spare {
                     Some(slab) => slab,
                     None => {
-                        let whole = if len > SLAB_OWN { len } else { SLAB };
-                        let own = len > SLAB_OWN;
+                        let whole = if len <= threshold { regular } else if lmb && !compact {
+                            oversized_slab_capacity(len, regular)
+                        } else { len };
+                        let own = len > threshold;
                         let resource = make(whole, own)?;
                         // SAFETY: a live buffer.
                         let gpu = unsafe { resource.GetGPUVirtualAddress() };
                         C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                        Slab { resource, gpu, len: whole, free: Runs::new(whole), own, used: 0 }
+                        Slab { compact, resource, gpu, len: whole, free: Runs::new(whole), own, used: 0 }
                     }
                 };
-                let Some(at) = slab.free.take(len) else {
+                // A dedicated lease occupies its entire padded buffer. Its
+                // unused tail must never be leased to another build.
+                let room = if lmb && len > threshold { slab.len } else { len };
+                let Some(at) = slab.free.take(room) else {
                     // (never: a whole slab fits its range) let it go
                     // as an emptied slab goes, with no lock held.
                     drop(s);
@@ -4658,6 +4715,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 // Prebuilt compaction adapted from ka1qux's Clancy (0d66ded8f507).
 // A producer's write claim covers every replay. Only after it is gone may
 // we read the final size and protect its range against in-place rebuilds.
+fn own_compaction_for(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
 fn compact_prebuilt_for(nvidia: bool, wine: bool, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
         Some("0") => false,
@@ -4689,6 +4754,11 @@ fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>) -> Option<(&'a Ar
         return None;
     }
     let size = g.compacted_size()?;
+    if crate::cardmem::lmb() {
+        let n = size.checked_next_multiple_of(256)?;
+        let saving = lease.len.saturating_sub(n);
+        return (n != 0 && saving >= 1024 && saving >= lease.len.div_ceil(10)).then_some((lease, n));
+    }
     worthwhile(size, lease.len).then_some((lease, size))
 }
 
@@ -4798,9 +4868,14 @@ fn candidates(most: usize) -> Vec<(u64, u64, u64, bool)> {
     let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     let start = NEXT.load(Ordering::Relaxed);
     let mut next = start;
+    let mut remaining = 16 << 20;
     for (&name, v) in m.range(start..).chain(m.range(..start)).take(most.max(1024)) {
         next = name.wrapping_add(1);
         if let Some((old, size)) = candidate(v, active.get(&name)) {
+            if crate::cardmem::lmb() {
+                if old.len > remaining { continue; }
+                remaining -= old.len;
+            }
             found.push((name, v.build, size, old.title));
             if found.len() == most {
                 break;
@@ -4841,9 +4916,10 @@ fn claim_compactions(
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let mut taken = Vec::new();
-    for (name, build, size, title) in candidates(compact_most()) {
-        // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
-        let Some(new) = Lease::take(size, title) else {
+    let lmb = crate::cardmem::lmb();
+    if lmb && !crate::host::started().is_multiple_of(4) { return; }
+    for (name, build, size, title) in candidates(if lmb { 64 } else { compact_most() }) {
+        let Some(new) = Lease::allocate(size, title, lmb) else {
             ABANDONED.fetch_add(1, Ordering::Relaxed);
             break;
         };

@@ -115,6 +115,8 @@ static const size_t INFO_KEPT = 16384;
 
 struct Heaps {
     bool cache = false;
+    bool lmb = false;
+    bool best_fit = true;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
@@ -252,6 +254,8 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->allocator = nullptr;
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
+    made->lmb = (flags & 4) != 0;
+    made->best_fit = !(flags & 8);
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = (flags & 4) ? block : block_for_pool(block, i);
@@ -388,13 +392,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         pool = check ? (on_small ? 2 : int(target)) : pool_for(target, on_small, info->SizeInBytes);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+        const auto fit = heaps->best_fit ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
+        in.Flags = fit |
                    (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
         if (FAILED(hr) && !grow) {
             // Reuse first. Query after AllocateMemory has released its locks.
             const BOOL admitted = check && check(heaps->block);
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+            in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
             *how = admitted ? 0 : 1;
         }
@@ -550,7 +555,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 return !pools[c.pool].movable();
             }), found.end());
         }
-        if (cap && found.size() > cap) {
+        if (!heaps->lmb && cap && found.size() > cap) {
             const auto scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
             last_sparse.page = larp_d3d12ma_sparse_page(scan, found.size(), cap);
         }
@@ -598,6 +603,26 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
+    if (heaps->lmb) {
+        UINT64 here = 0;
+        {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            auto was = heaps->taken.find(old_heap);
+            if (was == heaps->taken.end()) return E_FAIL;
+            here = was->second.taken;
+        }
+        // The source texture stays alive through the caller's Arc. Do not
+        // hold the tracking mutex across allocator calls or resource creation.
+        HRESULT result = heaps->pools[pool]->AllocateDenser(&in, &info, old_heap, here, &allocation);
+        if (FAILED(result)) {
+            if (result == E_OUTOFMEMORY) refusal = Refusal::NoFit;
+            return result;
+        }
+        *bytes = allocation->GetSize();
+        Piece* piece = piece_for(heaps, allocation, pool);
+        if (!piece) return E_OUTOFMEMORY;
+        return made_at(heaps, device, piece, &desc, state, texture);
+    }
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
@@ -659,21 +684,25 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
 
 // LMB pools all use the same block size. Recheck emptiness under the pool write lock.
 extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64 target, UINT64 used, BOOL spill) {
-    UINT64 limit = 0;
-    for (;;) {
-        UINT64 since = UINT64_MAX, empty = 0;
+    UINT64 empty = 0;
+    for (auto pool : heaps->pools) empty += pool->EmptyBlocks(nullptr) * heaps->block;
+    const UINT64 live = used > empty ? used - empty : 0;
+    UINT64 limit = !spill && target > live ? (target - live) / 2 : 0;
+    if (limit < (128ULL << 20)) limit = 128ULL << 20;
+    if (limit > (1ULL << 30)) limit = 1ULL << 30;
+
+    // Only a surplus warrants scanning block timestamps. A concurrent reuse
+    // can consume the surplus while we look, so recount before each release.
+    while (empty > limit) {
+        empty = 0;
+        UINT64 since = UINT64_MAX;
         D3D12MA::Pool* oldest = nullptr;
         for (auto pool : heaps->pools) {
             UINT64 at;
             empty += pool->EmptyBlocks(&at) * heaps->block;
             if (at < since) { oldest = pool; since = at; }
         }
-        if (!limit) {
-            const UINT64 live = used > empty ? used - empty : 0;
-            limit = !spill && target > live ? (target - live) / 2 : 0;
-            if (limit < (128ULL << 20)) limit = 128ULL << 20;
-            if (limit > (1ULL << 30)) limit = 1ULL << 30;
-        }
-        if (empty <= limit || !oldest || !oldest->ReleaseOldestEmptyBlock()) return;
+        if (empty <= limit || !oldest || !oldest->ReleaseOldestEmptyBlock()) break;
+        empty -= heaps->block;
     }
 }

@@ -65,6 +65,7 @@ pub(crate) fn on() -> bool {
 }
 
 fn wanted(var: Option<&str>, dedicated: u64) -> bool {
+    if crate::cardmem::lmb() { return small_card(dedicated) && !var.is_some_and(|v| v.trim() == "0"); }
     small_card(dedicated) && !var.is_some_and(|v| matches!(v.trim(), "0" | "off" | "OFF" | "false"))
 }
 

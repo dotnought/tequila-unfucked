@@ -1035,6 +1035,12 @@ public:
     If no name was associated with the allocation, returns NULL.
     */
     // LMB policy for fixed texture pools. Enable before publishing the pool.
+    HRESULT AllocateDenser(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** ppAllocation);
     void RetainEmptyBlocks();
     size_t EmptyBlocks(UINT64* oldest);
     BOOL ReleaseOldestEmptyBlock();

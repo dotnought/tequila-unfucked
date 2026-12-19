@@ -3086,6 +3086,7 @@ struct Store {
     /// Bytes dropped that the system may still count.
     going: PendingDrops,
     guard: crate::keptagain::Guard,
+    passes: (u64, usize),
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -3274,10 +3275,15 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
         let before = self.kept.len();
+        let remember = crate::cardmem::lmb() && self.guard.active();
+        let now = remember.then(crate::keptagain::now_ms);
         self.kept.retain(|_, name| {
             if let std::collections::hash_map::Entry::Occupied(entry) = self.by_name.entry(*name)
                 && which(entry.get())
             {
+                if let Some(now) = now {
+                    self.guard.dropped((name.path, name.index, name.first), now);
+                }
                 entry
                     .remove()
                     .evict(frame, &mut self.kept_bytes, &mut self.going);
@@ -3285,10 +3291,37 @@ impl Store {
             }
             true
         });
+        if remember { self.guard.hold_to(crate::keptagain::limit(self.kept.len())); }
         (before - self.kept.len()) as u64
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        if crate::cardmem::lmb() {
+            let (&since, &name) = self.kept.first_key_value()?;
+            let now = crate::keptagain::now_ms();
+            let key = (name.path, name.index, name.first);
+            let active = self.guard.active();
+            if active && self.limit != 0 {
+                if self.passes.0 != frame { self.passes = (frame, 0); }
+                self.guard.hold_to(crate::keptagain::limit(self.kept.len()));
+                let stored = self.by_name.get_mut(&name)?;
+                if self.passes.1 < self.kept.len() && self.guard.pass_over(key, stored.bytes, now) {
+                    self.passes.1 += 1;
+                    self.kept.remove(&since);
+                    self.tick = self.tick.wrapping_add(1);
+                    stored.since = self.tick;
+                    self.kept.insert(self.tick, name);
+                    return Some(0);
+                }
+            }
+            self.kept.remove(&since);
+            let stored = self.by_name.remove(&name)?;
+            if active {
+                self.guard.dropped(key, now);
+                self.guard.hold_to(crate::keptagain::limit(self.kept.len()));
+            }
+            return Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going));
+        }
         let now = crate::keptagain::now_ms();
         let mut skipped = Vec::new();
         while let Some((since, name)) = self.kept.pop_first() {
@@ -3307,9 +3340,6 @@ impl Store {
             let stored = self.by_name.remove(&name)?;
             if self.guard.active() {
                 self.guard.dropped((name.path, name.index, name.first), now);
-            }
-            if crate::cardmem::lmb() && self.guard.active() {
-                self.guard.hold_to(crate::keptagain::limit(self.kept.len()));
             }
             return Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going));
         }
@@ -3597,6 +3627,7 @@ pub(crate) fn submission() {
     SUBMITTING.set(true);
     maintenance::submit(crate::frame::current());
     SUBMITTING.set(false);
+    if crate::cardmem::lmb() { crate::cardmem::dispatch_lmb_spill(); }
     trace::tick();
 }
 
@@ -3616,6 +3647,9 @@ const SYNC_TRIM_EVICTIONS: usize = 32;
 /// submission can retry this frame. Store::release still enforces the cap
 /// on every insertion, and taking the required upload ops is independent.
 pub(crate) fn trim_lmb() {
+    if !crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target()) {
+        return;
+    }
     if let Ok(mut guard) = MIPS.try_write() && let Some(m) = guard.as_mut() {
         m.store.trim();
         sync_kept_bytes(m);
@@ -3746,7 +3780,14 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 }
 
 fn current_compaction_mode() -> CompactionMode {
-    if crate::cardmem::lmb() { return CompactionMode::Off; }
+    if crate::cardmem::lmb() {
+        static SMALL: OnceLock<bool> = OnceLock::new();
+        let small = SMALL.get().copied().unwrap_or_else(|| {
+            crate::host::made_host().map(|h| h.adapter_memory()).filter(|&v| v != 0)
+                .is_some_and(|v| *SMALL.get_or_init(|| v < 10 << 30))
+        });
+        return if small { CompactionMode::Worker } else { CompactionMode::Off };
+    }
     static MODE: OnceLock<CompactionMode> = OnceLock::new();
     *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
 }

@@ -295,6 +295,14 @@ pub(crate) struct DirectAlloc {
 }
 
 fn enabled() -> bool {
+    if crate::cardmem::lmb() {
+        static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+        return ASKED.get_or_init(|| match std::env::var("LARP_FED_DIRECT").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        }).unwrap_or_else(crate::heaps::lmb_small);
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_DIRECT_SLAB"))
 }

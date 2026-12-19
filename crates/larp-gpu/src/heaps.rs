@@ -111,10 +111,11 @@ pub(crate) enum Kind {
     CardTilesFixed = 4,
     /// Streamed geometry chunks must not pin the frame's buffer heaps.
     CardGeometryTiles = 5,
+    LmbSlabs = 6,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
@@ -158,7 +159,7 @@ fn card_heap_override(raw: &str) -> Option<u64> {
 
 fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
     match kind {
-        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTilesFixed | Kind::LmbSlabs => FIXED_TILE_HEAP,
         Kind::CardGeometryTiles => geometry_heap_size(automatic() <= SMALL_CARD_HEAP),
         Kind::Card => card.unwrap_or_else(automatic),
         // Preserve system memory heap sizing and the upload refill window.
@@ -166,16 +167,38 @@ fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<
     }
 }
 
+pub(crate) fn dedicated() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    BYTES.get().copied().unwrap_or_else(|| crate::host::made_host().map_or(0, |h| *BYTES.get_or_init(|| h.adapter_memory())))
+}
+
+pub(crate) fn lmb_small() -> bool {
+    crate::cardmem::lmb() && (1..SMALL_CARD).contains(&dedicated())
+}
+
+fn lmb_spares(kind: Kind) -> usize {
+    match kind {
+        Kind::CardTilesFixed | Kind::LmbSlabs => 0,
+        Kind::Card if !lmb_small() => {
+            static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *KEEP.get_or_init(|| std::env::var("LARP_HEAP_SPARES").ok()
+                .and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32))
+                .unwrap_or_else(|| if dedicated() >= 19_968 << 20 { 6 } else { 1 }))
+        }
+        _ => 1,
+    }
+}
+
 fn heap_size_of(kind: Kind) -> u64 {
     static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    // Fixed tile and geometry pools retain Tequila's placement granularity.
-    if kind == Kind::Card && crate::cardmem::lmb() {
-        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-        return match dedicated {
-            0 => HEAP,
-            d if d < 7 << 30 => 32 << 20,
-            d if d < SMALL_CARD => 64 << 20,
-            _ => HEAP,
+    if crate::cardmem::lmb() && kind.on_card() {
+        if !lmb_small() { return HEAP; }
+        let tiny = dedicated() < 7 << 30;
+        return match kind {
+            Kind::Card => if tiny { 32 << 20 } else { 64 << 20 },
+            Kind::CardGeometryTiles => 16 << 20,
+            Kind::CardTilesFixed | Kind::LmbSlabs => if tiny { 2 << 20 } else { 8 << 20 },
+            _ => unreachable!(),
         };
     }
     let card = if kind == Kind::Card {
@@ -203,7 +226,7 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles)
+        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::LmbSlabs)
     }
 }
 
@@ -282,7 +305,7 @@ impl Growth {
     }
 
     fn failed(self, error: Option<HRESULT>, now: u64) -> Self {
-        if self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+        if crate::cardmem::lmb() || (self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY))) {
             Self::RetryAfter(now.saturating_add(1_000))
         } else {
             Self::Unsupported
@@ -700,6 +723,11 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
 /// releases it before. Only misses serialize, and only within the same kind.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if crate::cardmem::lmb() && kind.on_card() {
+        let heap = heap_size_of(kind);
+        let cap = if kind == Kind::LmbSlabs { heap } else { heap / 2 };
+        if len > cap.min(MOST) { return None; }
+    }
     let one = crate::perf_flags::heap_grow_one();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
@@ -781,7 +809,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::LmbSlabs => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -869,8 +897,7 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
 /// "Heaps go back").
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
-    let large = kind == Kind::Card && crate::cardmem::lmb()
-        && crate::host::host().is_some_and(|h| h.adapter_memory() >= 19_968 << 20);
+    let lmb_limit = (kind.on_card() && crate::cardmem::lmb()).then(|| lmb_spares(kind));
     let released = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
@@ -885,8 +912,8 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
         let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
-        let retire = if large {
-            retire_on_return(6, heap, others)
+        let retire = if let Some(keep) = lmb_limit {
+            (keep == 0 || others.nth(keep - 1).is_some()).then_some(heap)
         } else if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
             retire_on_return(limit, heap, others)
         } else {
@@ -965,8 +992,21 @@ pub(crate) fn trim_idle_card_spare() {
     if crate::cardmem::lmb() {
         let keep = if f.used > f.target() { 0 } else if f.used.saturating_add(f.reserve()) >= f.target() { 1 } else { return };
         let now = crate::host::now_ms();
-        for kind in CARD_KINDS {
-            release(kind, take_spare(kind, now, 0, keep));
+        static HOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let hold = if keep == 0 { 0 } else {
+            *HOLD.get_or_init(|| std::env::var("LARP_CARD_HEAP_HOLD_S").ok()
+                .and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(3).saturating_mul(1000))
+        };
+        for kind in CARD_KINDS.into_iter().chain([Kind::LmbSlabs]) {
+            let limit = keep.min(lmb_spares(kind));
+            let mut gone = Vec::new();
+            {
+                let mut p = pool(kind);
+                while let Some(h) = take_cold_spare(&mut p.heaps, Growth::Ready, now, hold, limit) {
+                    gone.push(h);
+                }
+            }
+            for heap in gone { release(kind, Some(heap)); }
         }
         return;
     }
@@ -996,7 +1036,7 @@ mod tests {
     use super::*;
 
     const ALL_KINDS: [Kind; KINDS] = [
-        Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles,
+        Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles, Kind::LmbSlabs,
     ];
 
     #[test]
@@ -1318,7 +1358,7 @@ mod tests {
     #[test]
     fn trim_requires_a_continuously_empty_spare_and_a_pool_that_can_grow() {
         for kind in ALL_KINDS {
-            assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
+            assert_eq!(kind == Kind::LmbSlabs || CARD_KINDS.contains(&kind), kind.on_card());
         }
         for idle in [SPARE_IDLE_MS, OVER_BUDGET_IDLE_MS] {
             let cold = 1_000 + idle;
@@ -1551,6 +1591,7 @@ impl Piece {
 /// block of exactly the same size still belongs to the general card heaps.
 /// An own slab has a single long-lived occupant, even if exactly 4 MiB.
 pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
+    if crate::cardmem::lmb() { return Some(if lmb_small() { Kind::LmbSlabs } else { Kind::Card }); }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
         !std::env::var("LARP_RT_SLAB_HEAPS").is_ok_and(|v| v.trim() == "0")
@@ -1689,7 +1730,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = fixed_kind(kind, pool, len);
+    let kind = if crate::cardmem::lmb() {
+        if kind.on_card() && !lmb_small() { Kind::Card } else { kind }
+    } else { fixed_kind(kind, pool, len) };
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })

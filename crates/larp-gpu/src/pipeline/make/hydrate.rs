@@ -61,12 +61,13 @@ pub(super) fn idle() -> bool {
 /// `(commit, phys)`) and the card's spare bytes (`card`) all above their
 /// floors; nothing known counts as short.
 fn enough_room(memory: Option<(u64, u64)>, card: Option<u64>) -> bool {
-    memory.is_some_and(|(commit, phys)| commit >= COMMIT_FLOOR && phys >= PHYS_FLOOR)
+    memory.is_some_and(|(commit, phys)| commit >= (if crate::cardmem::lmb() { 8 << 30 } else { COMMIT_FLOOR }) && phys >= PHYS_FLOOR)
         && card.is_some_and(|spare| spare >= CARD_FLOOR)
 }
 
 /// The card's spare bytes under its budget now.
 fn card_spare() -> Option<u64> {
+    if crate::cardmem::lmb() { return crate::cardmem::room().1; }
     crate::cardmem::fresh_figures().filter(|f| f.budget != 0).map(|f| f.budget.saturating_sub(f.used))
 }
 
@@ -116,13 +117,19 @@ pub(super) struct Pass {
     tried: usize,
     /// The process's private bytes at the first hydration.
     start_bytes: Option<u64>,
+    remaining: u64,
     done: bool,
 }
 
 impl Pass {
     /// A pass if hydration is on for this PC ([`enabled`]).
     pub(super) fn new() -> Option<Self> {
-        if !enabled(total_ram_gib(), std::env::var("LARP_HYDRATE_PSOS").ok().as_deref()) {
+        if crate::cardmem::lmb() {
+            if !enabled(total_ram_gib(), std::env::var("LARP_PSO_IDLE_HYDRATE").ok().as_deref())
+                || lmb_retention().all || !lmb_retention().lasting {
+                return None;
+            }
+        } else if !enabled(total_ram_gib(), std::env::var("LARP_HYDRATE_PSOS").ok().as_deref()) {
             return None;
         }
         tracing::info!(
@@ -130,7 +137,7 @@ impl Pass {
             budget_mb = BLOB_BYTES >> 20,
             "pipelines: released pipelines are loaded back from their blobs while play is idle (LARP_HYDRATE_PSOS)"
         );
-        Some(Self { pending: None, next: Instant::now() + RETRY, kept: 0, tried: 0, start_bytes: None, done: false })
+        Some(Self { pending: None, next: Instant::now() + RETRY, kept: 0, tried: 0, start_bytes: None, remaining: BLOB_BYTES, done: false })
     }
 
     pub(super) fn exhausted(&self) -> bool {
@@ -151,8 +158,13 @@ impl Pass {
     /// taken (the first time: `false`, to look at demand again after).
     pub(super) fn prepare(&mut self) -> bool {
         self.postpone();
-        let start = *self.start_bytes.get_or_insert_with(private_bytes);
-        if over_budget(start, private_bytes(), self.kept) {
+        let spent = if crate::cardmem::lmb() {
+            self.remaining == 0
+        } else {
+            let start = *self.start_bytes.get_or_insert_with(private_bytes);
+            over_budget(start, private_bytes(), self.kept)
+        };
+        if spent {
             self.finish("budget spent");
             return false;
         }
@@ -203,7 +215,13 @@ impl Pass {
     pub(super) fn make(&mut self, p: &Arc<Pending>) {
         let _zone = larp_tracy::zone!("pipeline: idle hydration");
         forget_described();
-        let (made, _) = blobs::unless_on_disk(false, || HostPipeline::new(&p.shaders, p.graphics.as_deref(), false));
+        let make = || HostPipeline::new(&p.shaders, p.graphics.as_deref(), false);
+        let made = if crate::cardmem::lmb() {
+            blobs::cached_only(&mut self.remaining, || in_play_now() && WAITING.load(Ordering::Relaxed) == 0
+                && DONE_WAITERS.load(Ordering::Relaxed) == 0, make)
+        } else {
+            blobs::unless_on_disk(false, make).0
+        };
         forget_described();
         self.next = Instant::now() + GAP;
         if let Some(made) = made {
@@ -304,7 +322,7 @@ mod tests {
 
     #[test]
     fn idle_hydration_claims_under_the_queue_protocol() {
-        let mut pass = Pass { pending: None, next: Instant::now(), kept: 0, tried: 0, start_bytes: None, done: false };
+        let mut pass = Pass { pending: None, next: Instant::now(), kept: 0, tried: 0, start_bytes: None, remaining: BLOB_BYTES, done: false };
         assert!(pass.claim().is_none());
         let queued = Arc::new(Pending::new(vec![test_shader("pixel", "00000000000000aa")], None));
         queued.warmed.store(true, Ordering::Relaxed);

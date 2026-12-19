@@ -292,6 +292,39 @@ impl RetentionChecks {
     }
 }
 
+struct LmbRetention {
+    all: bool,
+    drawn: bool,
+    lasting: bool,
+}
+
+fn lmb_retention() -> &'static LmbRetention {
+    static SETTINGS: std::sync::OnceLock<LmbRetention> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let enabled = |key: &str, default| std::env::var(key).map_or(default, |v|
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let one = |key: &str| std::env::var(key).is_ok_and(|v| v.trim() == "1");
+        let live = !one("LARP_PRELOAD");
+        LmbRetention {
+            all: one("LARP_KEEP_GRAPHICS_PIPELINES"),
+            drawn: live && enabled("LARP_KEEP_DRAWN_PIPELINES", true),
+            lasting: live && enabled("LARP_KEEP_LASTING_PIPELINES",
+                memory_status().is_some_and(|m| m.ull_total_phys >> 20 > 32_768)),
+        }
+    })
+}
+
+static LMB_DRAWN_LOW: AtomicBool = AtomicBool::new(false);
+static LMB_QUAD_LOW: AtomicBool = AtomicBool::new(false);
+
+fn lmb_commit_sample() {
+    let Some((commit, _)) = avail_memory_headroom() else { return };
+    for (flag, low, resume) in [(&LMB_DRAWN_LOW, 4, 6), (&LMB_QUAD_LOW, 2, 3)] {
+        let gib: u64 = if flag.load(Ordering::Relaxed) { resume } else { low };
+        flag.store(commit < (gib << 30), Ordering::Relaxed);
+    }
+}
+
 fn retention_mode() -> Retention {
     static MODE: OnceLock<Retention> = OnceLock::new();
     *MODE.get_or_init(|| retention_from(std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok().as_deref()))
@@ -621,6 +654,14 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
+        if crate::cardmem::lmb() {
+            static INITIAL: std::sync::Once = std::sync::Once::new();
+            INITIAL.call_once(lmb_commit_sample);
+            let policy = lmb_retention();
+            return policy.all || (self.base.is_some() && !LMB_QUAD_LOW.load(Ordering::Relaxed))
+                || (!LMB_DRAWN_LOW.load(Ordering::Relaxed)
+                    && ((policy.lasting && self.blocks_draw()) || (policy.drawn && tier == TIER_DRAWN)));
+        }
         if tier == TIER_PREDICTED {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
@@ -774,7 +815,10 @@ impl Pending {
             } else {
                 &KEPT_FOR_DRAWS
             };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            let previous = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if crate::cardmem::lmb() && !compute && made.is_some() && (previous + 1).is_multiple_of(64) {
+                lmb_commit_sample();
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`

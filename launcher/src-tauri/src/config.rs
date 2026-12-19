@@ -852,6 +852,22 @@ mod tests {
     }
 
     #[test]
+    fn vram_management_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert_eq!(config.launch.vram_management, None);
+        config.launch.vram_management = Some("lmb062".into());
+        config.save(dir.path()).unwrap();
+        let mut loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.vram_management.as_deref(), Some("lmb062"));
+        loaded.launch.vram_management = Some("unknown".into());
+        assert!(loaded.validate().is_err());
+        loaded.launch.vram_management = None;
+        loaded.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().launch.vram_management, None);
+    }
+
+    #[test]
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());

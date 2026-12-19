@@ -15,6 +15,9 @@ jobs:
           node-version: 24
       - run: npm install -g pnpm@10
       - run: ./scripts/build-release.ps1 -SkipInstaller
+      - name: Verify launcher setting persistence
+        working-directory: launcher/src-tauri
+        run: cargo test --release --locked --target-dir ../../target/launcher vram_management_round_trip
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
